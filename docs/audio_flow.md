@@ -125,17 +125,32 @@ plugin also listens for `speak` and `ovos.utterance.speak` on the agent bus
 (`handle_speak_prefetch()`): when one is addressed to a connected client whose `allowed_types`
 include `speak:synth`, the sentence is synthesised at once on a small thread
 pool, with the voice and language the client's later `speak:synth` will get
-(the connection's session, or the language its last `speak:synth` used), after
-the same dialog transformers.
+(the connection's session, or the languages its last `speak:synth` resolved
+to), after the same dialog transformers. The reply's own `data.lang` is not
+used: a client asks in its own language, and a dialog transformer that
+rewrites by language would otherwise make the prefetch and the request
+synthesise different sentences.
 
 Every synthesis goes through `_synth_shared()`: one synthesis per voice and
 sentence (the TTS cache key), shared by every caller. The satellite's
 `speak:synth` therefore either takes the finished file or waits for the
 synthesis already running; it never starts a second one. A prefetch that
-failed is not reused: the request then synthesises on its own. A `speak`
-that is a client's own request (its source is a connected peer), one for a
-peer that is not connected, and one for a client that may not ask for audio
-start nothing.
+finds the sentence already synthesised or running returns at once, so the
+same sentence under both bus names never holds a prefetch thread that the
+next sentence needs. A prefetch that failed is not reused: the request then
+synthesises again. A request that has waited `tts_join_timeout` for a
+synthesis still running synthesises into a temporary file of its own
+(`_synth_private()`), never into the sentence's TTS cache file, which the
+running synthesis is still writing. A `speak` that is a client's own request
+(its source is a connected peer), one for a peer that is not connected, and
+one for a client that may not ask for audio start nothing.
+
+Answers leave in the order the client asked (`_take_synth_turn()`,
+`_wait_synth_turn()`, `_end_synth_turn()`). Requests run on several bus
+threads at once and a later, shorter sentence is often ready first, but a
+satellite plays audio in the order it arrives. An answer waits for the
+client's earlier ones, for at most `tts_join_timeout`; a request that fails
+lets the next one go.
 
 ```
 OVOS skill → speak ──┬─ forwarded to the client ─→ client → speak:synth ─┐

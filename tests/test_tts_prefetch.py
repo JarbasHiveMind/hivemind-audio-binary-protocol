@@ -37,9 +37,11 @@ class CountingTTS(TTS):
         super().__init__(config={"preloaded_cache": cache_dir, "enable_cache": enable_cache})
         CountingTTS.made.append(self)
         self.calls: list = []
+        self.files: list = []
         self.started = threading.Event()
         self.gate = threading.Event()
         self.gate.set()
+        self.holds: dict = {}  # sentence -> Event, holds only that sentence
         self.fail_first = fail_first
         self._lock = threading.Lock()
 
@@ -50,9 +52,13 @@ class CountingTTS(TTS):
     def get_tts(self, sentence, wav_file, lang=None, voice=None):
         with self._lock:
             self.calls.append((sentence, lang))
+            self.files.append(wav_file)
             n = len(self.calls)
         self.started.set()
         assert self.gate.wait(10), "test gate never opened"
+        hold = self.holds.get(sentence)
+        if hold is not None:
+            assert hold.wait(10), "test hold never released"
         if self.fail_first and n == 1:
             raise RuntimeError("phoonnx answered 500")
         with open(wav_file, "wb") as f:
@@ -86,6 +92,8 @@ def cache_dir(tmp_path, monkeypatch):
     # a failed test must not leave a synthesis thread held open
     for tts in CountingTTS.made:
         tts.gate.set()
+        for hold in tts.holds.values():
+            hold.set()
     CountingTTS.made.clear()
 
 
@@ -370,3 +378,131 @@ def test_a_reply_of_several_sentences_is_synthesised_in_parallel(cache_dir):
 
     assert sorted(c[0] for c in tts.calls) == ["One.", "Three.", "Two."]
     assert [a.metadata["utterance"] for a in tts_audio(board)] == ["One.", "Two.", "Three."]
+
+
+def test_a_sentence_under_both_spellings_does_not_hold_a_prefetch_thread(cache_dir):
+    """Each sentence of a reply arrives under both bus names. The duplicate of
+    sentence A must not sit on the second prefetch thread waiting for A while
+    sentence B is queued: B starts while A is still being synthesised."""
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()
+    board = Client()
+    proto = make_protocol(tts, [board])
+
+    for sentence in ("One.", "Two."):
+        proto.agent_protocol.bus.emit(reply_speak(utterance=sentence, msg_type="speak"))
+        proto.agent_protocol.bus.emit(reply_speak(utterance=sentence, msg_type="ovos.utterance.speak"))
+    wait_for(lambda: len(tts.calls) == 2, timeout=2)
+    tts.gate.set()
+    wait_for(lambda: proto._prefetch_pending == 0)
+
+    assert sorted(c[0] for c in tts.calls) == ["One.", "Two."]
+
+
+def test_a_request_that_stops_waiting_does_not_write_the_running_synthesis_file(cache_dir):
+    """A request that gives up on a synthesis still running must not
+    synthesise into the same TTS cache file: that would truncate the file
+    the running synthesis writes, and later readers would get a broken WAV."""
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()
+    board = Client()
+    proto = make_protocol(tts, [board], config={"tts_join_timeout": 0.2})
+
+    proto.agent_protocol.bus.emit(reply_speak())
+    assert tts.started.wait(5)
+    answered = threading.Thread(target=proto.handle_speak_synth, args=(board_synth(board),))
+    answered.start()
+    wait_for(lambda: len(tts.calls) == 2)
+    tts.gate.set()
+    answered.join(5)
+    wait_for(lambda: proto._prefetch_pending == 0)
+
+    assert tts.files[0] != tts.files[1], "the request wrote the running synthesis's cache file"
+    with open(tts.files[0], "rb") as f:
+        assert f.read().startswith(b"RIFF1"), "the shared synthesis's file was overwritten"
+    (audio,) = tts_audio(board)
+    assert audio.payload.startswith(b"RIFF2")
+
+
+def test_prefetch_transforms_the_sentence_in_the_language_the_request_will_use(cache_dir):
+    """A French reply to a client whose session is English: the client's
+    speak:synth, without data.lang, runs the dialog transformers in English.
+    The prefetch must too, or it synthesises a different sentence and the
+    request misses it."""
+    tts = CountingTTS(cache_dir)
+    board = Client(lang="en-US")
+    proto = make_protocol(tts, [board])
+    proto.dialog_transformers = MagicMock()
+    proto.dialog_transformers.transform.side_effect = \
+        lambda utterance, ctx: (f"{utterance} [{ctx['lang'].lower()}]", {})
+
+    proto.agent_protocol.bus.emit(reply_speak(lang="fr-FR"))
+    wait_for(lambda: proto._prefetch_pending == 0)
+    request = board_synth(board)
+    request.data.pop("lang")
+    proto.handle_speak_synth(request)
+
+    assert [c[0] for c in tts.calls] == [f"{SENTENCE} [en-us]"]
+
+
+def test_prefetch_uses_the_language_a_client_puts_in_its_requests(cache_dir):
+    """A client that tags each speak:synth with data.lang: once it has asked,
+    the prefetch transforms its sentences in that language."""
+    tts = CountingTTS(cache_dir)
+    board = Client(lang="en-US")
+    proto = make_protocol(tts, [board])
+    proto.dialog_transformers = MagicMock()
+    proto.dialog_transformers.transform.side_effect = \
+        lambda utterance, ctx: (f"{utterance} [{ctx['lang'].lower()}]", {})
+
+    proto.handle_speak_synth(board_synth(board, utterance="Bonjour.", lang="fr-FR"))
+    proto.agent_protocol.bus.emit(reply_speak(lang="en-US"))
+    wait_for(lambda: proto._prefetch_pending == 0)
+    proto.handle_speak_synth(board_synth(board, lang="fr-FR"))
+
+    assert [c[0] for c in tts.calls] == ["Bonjour. [fr-fr]", f"{SENTENCE} [fr-fr]"]
+
+
+def test_answers_leave_in_the_order_the_client_asked(cache_dir):
+    """The second sentence is ready first (the first is still being
+    synthesised). The satellite plays audio in arrival order, so the
+    second answer waits for the first."""
+    tts = CountingTTS(cache_dir)
+    tts.holds["One."] = threading.Event()
+    board = Client()
+    proto = make_protocol(tts, [board])
+
+    proto.agent_protocol.bus.emit(reply_speak(utterance="One."))
+    proto.agent_protocol.bus.emit(reply_speak(utterance="Two."))
+    wait_for(lambda: len(tts.calls) == 2)
+    wait_for(lambda: proto._prefetch_pending == 1)  # "Two." is done
+
+    first = threading.Thread(target=proto.handle_speak_synth,
+                             args=(board_synth(board, utterance="One."),))
+    first.start()
+    time.sleep(0.1)
+    second = threading.Thread(target=proto.handle_speak_synth,
+                              args=(board_synth(board, utterance="Two."),))
+    second.start()
+    time.sleep(0.2)
+    assert not tts_audio(board), "the second answer left before the first"
+
+    tts.holds["One."].set()
+    first.join(5)
+    second.join(5)
+    assert [a.metadata["utterance"] for a in tts_audio(board)] == ["One.", "Two."]
+    assert proto._synth_turns == {}, "a finished client's turns were kept"
+
+
+def test_a_failed_answer_does_not_block_the_next_one(cache_dir):
+    tts = CountingTTS(cache_dir, fail_first=True)
+    board = Client()
+    proto = make_protocol(tts, [board], config={"tts_prefetch": False})
+
+    with pytest.raises(RuntimeError):
+        proto.handle_speak_synth(board_synth(board, utterance="One."))
+    start = time.monotonic()
+    proto.handle_speak_synth(board_synth(board, utterance="Two."))
+
+    assert time.monotonic() - start < 1
+    assert [a.metadata["utterance"] for a in tts_audio(board)] == ["Two."]

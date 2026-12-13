@@ -85,6 +85,19 @@ class SharedSynth:
     prefetched: bool = False
 
 
+@dataclass
+class SynthTurns:
+    """One client's ``speak:synth`` requests still being answered.
+
+    Tickets are handed out in arrival order (``issued``); ``serving`` is the
+    oldest ticket not yet answered, and ``finished`` holds later tickets
+    already answered or failed.
+    """
+    issued: int = 0
+    serving: int = 0
+    finished: set = field(default_factory=set)
+
+
 class AudioCallbacks(ListenerCallbacks):
     """
     Callbacks for handling various stages of audio recognition
@@ -474,9 +487,15 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             return
         self._synths_lock = threading.Lock()
         self._synths: Dict[Tuple[str, str], SharedSynth] = {}
-        self._synth_langs: Dict[str, str] = {}
+        # per client: (TTS voice language, dialog transformer language) its
+        # last speak:synth resolved to
+        self._synth_langs: Dict[str, Tuple[str, Optional[str]]] = {}
         self._prefetch_pool: Optional[ThreadPoolExecutor] = None
         self._prefetch_pending = 0
+        # per client, the order its speak:synth requests came in, so their
+        # answers leave in that order (see _take_synth_turn)
+        self._synth_turns_cond = threading.Condition()
+        self._synth_turns: Dict[str, SynthTurns] = {}
 
     def _synth_key(self, utterance: str, ctxt: Any) -> Tuple[str, str]:
         """The TTS cache's own identity of a sentence: voice (plugin, voice,
@@ -498,15 +517,24 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             for _, key in sorted(finished)[:excess]:
                 self._synths.pop(key, None)
 
-    def _synth_shared(self, utterance: str, ctxt: Any, prefetch: bool = False) -> str:
+    def _synth_shared(self, utterance: str, ctxt: Any, prefetch: bool = False) -> Optional[str]:
         """Synthesise ``utterance`` once, however many callers ask for it.
 
         The first caller for a (voice, sentence) key runs the TTS plugin; a
         caller that arrives while it runs waits for it and takes the same
         file, and one that arrives later takes the finished file for
         ``tts_result_ttl`` seconds (the plugin's own cache, when on, keeps it
-        longer). A failed or timed-out shared synthesis is not reused: the
-        caller then synthesises on its own, as it would have without sharing.
+        longer).
+
+        A prefetch that finds the sentence already synthesised or running
+        returns at once: nobody waits for its result, and waiting would hold a
+        prefetch thread that the next sentence of the reply needs.
+
+        A failed shared synthesis is not reused: the caller tries once more,
+        as the new owner or by joining whoever took over. A shared synthesis
+        still running after ``tts_join_timeout`` is left alone: the caller
+        synthesises into a file of its own (``_synth_private()``), since the
+        TTS cache path of the sentence is the one the owner is still writing.
 
         Args:
             utterance: The sentence to speak, after dialog transformers.
@@ -514,33 +542,59 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             prefetch: True when nobody has asked for the audio yet.
 
         Returns:
-            str: Path to the synthesised audio file.
+            Optional[str]: Path to the synthesised audio file. ``None`` only
+            for a prefetch that found another synthesis of the sentence still
+            running.
         """
         self._ensure_synth_state()
         key = self._synth_key(utterance, ctxt)
-        now = time.monotonic()
-        with self._synths_lock:
-            self._forget_old_synths(now)
-            shared = self._synths.get(key)
-            reusable = shared is not None and (
-                not shared.done.is_set()
-                or (shared.error is None and shared.wav is not None
-                    and os.path.isfile(shared.wav)))
-            owner = not reusable
+        timeout = float(self.config.get("tts_join_timeout", SYNTH_JOIN_TIMEOUT))
+        started = time.monotonic()
+        for _attempt in range(2):
+            with self._synths_lock:
+                self._forget_old_synths(time.monotonic())
+                shared = self._synths.get(key)
+                reusable = shared is not None and (
+                    not shared.done.is_set()
+                    or (shared.error is None and shared.wav is not None
+                        and os.path.isfile(shared.wav)))
+                owner = not reusable
+                if owner:
+                    shared = SharedSynth(prefetched=prefetch)
+                    self._synths[key] = shared
+
             if owner:
-                shared = SharedSynth(prefetched=prefetch)
-                self._synths[key] = shared
-
-        if not owner:
-            timeout = float(self.config.get("tts_join_timeout", SYNTH_JOIN_TIMEOUT))
-            ran = "prefetched" if shared.prefetched else "running"
-            if shared.done.wait(timeout) and shared.error is None and shared.wav:
-                LOG.debug(f"TTS shared ({ran}, waited {time.monotonic() - now:.3f}s): {key[1]}")
+                return self._synth_owned(key, shared, utterance, ctxt)
+            if prefetch:
                 return shared.wav
-            LOG.warning(f"TTS shared synthesis unusable ({ran}), synthesising again: {key[1]}")
-            wav, _ = self.plugins.tts.synth(utterance, ctxt)
-            return str(wav)
 
+            ran = "prefetched" if shared.prefetched else "running"
+            remaining = max(0.0, timeout - (time.monotonic() - started))
+            if shared.done.wait(remaining) and shared.error is None and shared.wav:
+                LOG.debug(f"TTS shared ({ran}, waited {time.monotonic() - started:.3f}s): {key[1]}")
+                return shared.wav
+            if not shared.done.is_set():
+                break  # still running: its cache file is not ours to write
+            LOG.warning(f"TTS shared synthesis failed ({ran}), synthesising again: {key[1]}")
+
+        LOG.warning(f"TTS shared synthesis unusable after {time.monotonic() - started:.3f}s, "
+                    f"synthesising into a file of its own: {key[1]}")
+        return self._synth_private(utterance, ctxt)
+
+    def _synth_owned(self, key: Tuple[str, str], shared: SharedSynth,
+                     utterance: str, ctxt: Any) -> str:
+        """Run the TTS plugin for a shared synthesis this caller owns, and
+        publish the outcome to everyone waiting on it.
+
+        Args:
+            key: The shared-synthesis key (voice, sentence hash).
+            shared: The entry this caller created for ``key``.
+            utterance: The sentence to speak.
+            ctxt: The TTS plugin's context (voice, language).
+
+        Returns:
+            str: Path to the synthesised audio file (the TTS cache's path).
+        """
         try:
             wav, _ = self.plugins.tts.synth(utterance, ctxt)
             shared.wav = str(wav)
@@ -554,6 +608,27 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         finally:
             shared.finished_at = time.monotonic()
             shared.done.set()
+
+    def _synth_private(self, utterance: str, ctxt: Any) -> str:
+        """Synthesise into a temporary file no other synthesis writes.
+
+        Used when a shared synthesis of the same sentence is still running:
+        ``TTS.synth()`` would write the sentence's TTS cache file, which the
+        running synthesis has open, and truncate it under the reader.
+
+        Args:
+            utterance: The sentence to speak.
+            ctxt: The TTS plugin's context (voice, language).
+
+        Returns:
+            str: Path to the synthesised audio file.
+        """
+        tts = self.plugins.tts
+        ext = getattr(tts, "audio_ext", None) or "wav"
+        fd, path = tempfile.mkstemp(prefix="tts-", suffix=f".{ext}")
+        os.close(fd)
+        wav, _ = tts.get_tts(utterance, path, **ctxt.synth_kwargs)
+        return str(wav)
 
     # prefetch
     def _synth_clients(self, message: Message) -> List[HiveMindClientConnection]:
@@ -592,6 +667,15 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         ``speak:synth`` before is assumed to send the same language again;
         otherwise the connection's session decides, as it does for a client
         that names only its session id (a Thalovant Mini).
+
+        Two languages are predicted, as the request will resolve them: the
+        TTS voice's (the session's, ``TTS._get_ctxt()``) and the dialog
+        transformers' (``get_message_lang()``: the request's ``data.lang``,
+        else its session's). The reply's own ``data.lang`` is not used: a
+        client asks in its own language, whatever the reply was tagged with,
+        and dialog transformers that rewrite by language would otherwise give
+        the prefetch and the request different sentences, hence different
+        cache keys.
         """
         session = client.sess.serialize()
         # hivemind-core gives a non-admin client's session id its own
@@ -600,32 +684,36 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         # is read from the message unless the id is "default").
         if not getattr(client, "is_admin", False) and session.get("session_id") == "default":
             session["session_id"] = f"{client.peer}:default"
-        learned = self._synth_langs.get(client.peer)
-        if learned:
-            session["lang"] = learned
+        tts_lang, request_lang = self._synth_langs.get(client.peer) or (None, None)
+        if tts_lang:
+            session["lang"] = tts_lang
         data = {"utterance": message.data["utterance"]}
-        if message.data.get("lang"):
-            data["lang"] = message.data["lang"]
+        lang = request_lang or session.get("lang")
+        if lang:
+            data["lang"] = lang
         return Message(SYNTH_MSG_TYPE, data,
                        {"session": session, "source": client.peer,
                         "destination": "audio"})
 
     def _remember_synth_lang(self, message: Message) -> None:
-        """Note the language the TTS plugin takes from a client's own
-        ``speak:synth``, so the next prefetch for that client uses it too."""
+        """Note the languages a client's own ``speak:synth`` resolves to (the
+        TTS voice's and the dialog transformers'), so the next prefetch for
+        that client uses the same."""
         self._ensure_synth_state()
         source = message.context.get("source")
         if not isinstance(source, str):
             return
         try:
-            lang = self.plugins.tts._get_ctxt({"message": message}).lang
+            tts_lang = self.plugins.tts._get_ctxt({"message": message}).lang
+            request_lang = get_message_lang(message)
         except Exception:
             return
-        if isinstance(lang, str) and lang:
+        if isinstance(tts_lang, str) and tts_lang:
             self._synth_langs.pop(source, None)
             if len(self._synth_langs) >= SYNTH_RESULT_MAX:
                 self._synth_langs.pop(next(iter(self._synth_langs)))
-            self._synth_langs[source] = lang
+            self._synth_langs[source] = (
+                tts_lang, request_lang if isinstance(request_lang, str) else None)
 
     def handle_speak_prefetch(self, message: Message) -> None:
         """Start synthesising a ``speak`` for the clients that will ask for it.
@@ -663,7 +751,9 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             utterance, _ = self.transform_dialogs(synth_message.data["utterance"], lang)
             ctxt = self.plugins.tts._get_ctxt({"message": synth_message})
             start = time.monotonic()
-            self._synth_shared(utterance, ctxt, prefetch=True)
+            if self._synth_shared(utterance, ctxt, prefetch=True) is None:
+                LOG.debug("TTS prefetch skipped, the sentence is already being synthesised")
+                return
             LOG.debug(f"TTS prefetched in {time.monotonic() - start:.3f}s for "
                       f"{synth_message.context.get('source')}")
         except Exception as e:
@@ -880,21 +970,96 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         payload = HiveMessage(HiveMessageType.BUS, msg)
         client.send(payload)
 
-    def handle_speak_synth(self, message: Message):
-        client = self.hm_protocol.clients[message.context["source"]]
-        lang = get_message_lang(message)
-        self._remember_synth_lang(message)
+    # answers in the order asked
+    def _take_synth_turn(self, peer: str) -> int:
+        """Give a client's ``speak:synth`` its place among that client's
+        requests still being answered.
 
-        message.data["utterance"], context = self.transform_dialogs(message.data["utterance"], lang)
-        wav = self.get_tts(message)
-        with open(wav, "rb") as f:
-            bin_data = f.read()
-        metadata = {"lang": lang,
-                    "file_name": wav.split("/")[-1],
-                    "utterance": message.data["utterance"]}
-        metadata.update(context)
-        payload = HiveMessage(HiveMessageType.BINARY,
-                              payload=bin_data,
-                              metadata=metadata,
-                              bin_type=HiveMindBinaryPayloadType.TTS_AUDIO)
-        client.send(payload)
+        Requests are handled on several bus threads at once, and with shared
+        and prefetched syntheses a later sentence is often ready first. A
+        satellite plays the audio in the order it arrives (the WAV metadata
+        does not say which request it answers), so each answer waits for the
+        earlier ones (``_wait_synth_turn()``).
+
+        Args:
+            peer: The requesting client's peer id.
+
+        Returns:
+            int: The request's ticket, to pass to the other turn methods.
+        """
+        self._ensure_synth_state()
+        with self._synth_turns_cond:
+            turns = self._synth_turns.setdefault(peer, SynthTurns())
+            ticket = turns.issued
+            turns.issued += 1
+            return ticket
+
+    def _wait_synth_turn(self, peer: str, ticket: int, timeout: float) -> bool:
+        """Wait until every earlier request of this client is answered.
+
+        Args:
+            peer: The requesting client's peer id.
+            ticket: This request's ticket from ``_take_synth_turn()``.
+            timeout: Seconds to wait at most.
+
+        Returns:
+            bool: False when an earlier answer is still owed after ``timeout``.
+        """
+        with self._synth_turns_cond:
+            turns = self._synth_turns.get(peer)
+            if turns is None:
+                return True
+            return self._synth_turns_cond.wait_for(
+                lambda: turns.serving >= ticket, timeout)
+
+    def _end_synth_turn(self, peer: str, ticket: int) -> None:
+        """Mark a request answered (or failed) and let the next one go.
+
+        Args:
+            peer: The requesting client's peer id.
+            ticket: This request's ticket from ``_take_synth_turn()``.
+        """
+        with self._synth_turns_cond:
+            turns = self._synth_turns.get(peer)
+            if turns is None:
+                return
+            turns.finished.add(ticket)
+            while turns.serving in turns.finished:
+                turns.finished.discard(turns.serving)
+                turns.serving += 1
+            if turns.serving >= turns.issued:
+                self._synth_turns.pop(peer, None)
+            self._synth_turns_cond.notify_all()
+
+    def handle_speak_synth(self, message: Message) -> None:
+        """Answer a client's ``speak:synth`` with the sentence's WAV, as a
+        binary ``TTS_AUDIO`` message, in the order the client asked.
+
+        Args:
+            message: The client's ``speak:synth`` (``data.utterance``).
+        """
+        client = self.hm_protocol.clients[message.context["source"]]
+        ticket = self._take_synth_turn(client.peer)
+        try:
+            lang = get_message_lang(message)
+            self._remember_synth_lang(message)
+
+            message.data["utterance"], context = self.transform_dialogs(message.data["utterance"], lang)
+            wav = self.get_tts(message)
+            with open(wav, "rb") as f:
+                bin_data = f.read()
+            metadata = {"lang": lang,
+                        "file_name": wav.split("/")[-1],
+                        "utterance": message.data["utterance"]}
+            metadata.update(context)
+            payload = HiveMessage(HiveMessageType.BINARY,
+                                  payload=bin_data,
+                                  metadata=metadata,
+                                  bin_type=HiveMindBinaryPayloadType.TTS_AUDIO)
+            timeout = float(self.config.get("tts_join_timeout", SYNTH_JOIN_TIMEOUT))
+            if not self._wait_synth_turn(client.peer, ticket, timeout):
+                LOG.warning(f"an earlier speak:synth of {client.peer} is still unanswered "
+                            f"after {timeout}s, sending this one out of order")
+            client.send(payload)
+        finally:
+            self._end_synth_turn(client.peer, ticket)
