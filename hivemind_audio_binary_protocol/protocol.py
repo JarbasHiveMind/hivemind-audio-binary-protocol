@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from queue import Queue
-from typing import Dict, Any, Iterator, List, Tuple, Optional, Union
+from typing import Dict, Any, Iterator, List, Set, Tuple, Optional, Union
 
 import pybase64
 from hivemind_bus_client.message import HiveMessage, HiveMessageType, HiveMindBinaryPayloadType
@@ -76,6 +76,11 @@ PREFETCH_WORKERS = 2
 #: the same time only slows the first: the reply's first sentence is never
 #: shared with a later one. Syntheses wait in the order their sentences came.
 SYNTH_CONCURRENCY = 1
+#: How long a synthesis whose turn has come waits for an earlier sentence
+#: whose place is taken but which has not reached ``SynthGate`` yet: two
+#: prefetch threads start together, and the later sentence's thread can get
+#: there first (seconds).
+SYNTH_ORDER_GRACE = 0.2
 #: At most this many prefetches wait for a thread; more are not started.
 PREFETCH_MAX_PENDING = 32
 #: How long a ``speak:synth`` waits for a synthesis already running for the
@@ -109,42 +114,101 @@ class SharedSynth:
 
 
 class SynthGate:
-    """At most ``slots`` syntheses at once; the waiting one that came first
-    (lowest ``order``) goes next.
+    """At most ``slots`` syntheses at once, the earliest sentence first.
 
-    ``order`` comes from ``AudioBinaryProtocol._next_synth_order()``, taken on
-    the agent bus thread when a ``speak`` is seen or a ``speak:synth`` comes
-    in, so a reply's sentences are synthesised in the order they were said.
+    ``reserve()`` gives each synthesis its place when its sentence is seen
+    (a ``speak`` forwarded, a ``speak:synth`` received), on the agent bus
+    thread, so places follow the order the sentences were said. The threads
+    that synthesise start later and can reach ``turn()`` in another order:
+    the second sentence's thread may arrive first. So a free slot goes to the
+    lowest place waiting, and only once every lower place still on its way
+    has arrived, been ``release()``d, or had ``grace`` seconds to arrive.
     """
 
-    def __init__(self, slots: int) -> None:
+    def __init__(self, slots: int, grace: float = SYNTH_ORDER_GRACE) -> None:
         """
         Args:
             slots: Syntheses allowed at once (at least 1).
+            grace: Seconds a synthesis whose turn has come waits for an
+                earlier place still on its way.
         """
         self._cond = threading.Condition()
         self._slots = max(1, slots)
+        self._grace = max(0.0, grace)
         self._busy = 0
         self._waiting: List[int] = []
+        self._running: Set[int] = set()
+        self._open: Set[int] = set()
+        self._places = itertools.count()
+
+    def reserve(self) -> int:
+        """Take the next place. Its holder calls ``turn()`` to synthesise, or
+        ``release()`` when it will not.
+
+        Returns:
+            int: The place; lower goes first.
+        """
+        with self._cond:
+            order = next(self._places)
+            self._open.add(order)
+            return order
+
+    def release(self, order: Optional[int]) -> None:
+        """Say that ``order`` will not come to ``turn()`` (any more), so the
+        places after it do not wait for it. Safe to call more than once.
+
+        Args:
+            order: A place from ``reserve()``, or ``None``.
+        """
+        if order is None:
+            return
+        with self._cond:
+            if order in self._open:
+                self._open.discard(order)
+                self._cond.notify_all()
+
+    def _on_its_way(self, order: int) -> List[int]:
+        """Lower places reserved but neither running nor released."""
+        return [o for o in self._open if o < order and o not in self._running]
 
     @contextmanager
     def turn(self, order: int) -> Iterator[None]:
-        """Hold a slot for one synthesis, once every earlier waiter has one.
+        """Hold a slot for one synthesis, once every earlier place has had
+        its turn or given it up.
 
         Args:
             order: The synthesis's place; lower goes first.
         """
         with self._cond:
             heapq.heappush(self._waiting, order)
-            while not (self._busy < self._slots and self._waiting[0] == order):
-                self._cond.wait()
+            deadline: Optional[float] = None
+            while True:
+                if self._busy < self._slots and self._waiting[0] == order:
+                    late = self._on_its_way(order)
+                    if not late:
+                        break
+                    now = time.monotonic()
+                    if deadline is None:
+                        deadline = now + self._grace
+                    if now >= deadline:
+                        # they missed their place; they still go by order
+                        # when they come, but nobody waits for them again
+                        self._open.difference_update(late)
+                        break
+                    self._cond.wait(deadline - now)
+                else:
+                    self._cond.wait()
             heapq.heappop(self._waiting)
             self._busy += 1
+            self._running.add(order)
+            self._cond.notify_all()
         try:
             yield
         finally:
             with self._cond:
                 self._busy -= 1
+                self._running.discard(order)
+                self._open.discard(order)
                 self._cond.notify_all()
 
 
@@ -586,14 +650,15 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         self._answer_pool: Optional[ThreadPoolExecutor] = None
         self._answers_pending = 0
         # syntheses run at most tts_synth_concurrency at once, earliest first
-        self._synth_orders = itertools.count()
         self._synth_gate = SynthGate(int(self.config.get("tts_synth_concurrency", SYNTH_CONCURRENCY)))
 
     def _next_synth_order(self) -> int:
         """The next place among syntheses: the earlier a sentence was seen,
-        the sooner it is synthesised (``SynthGate``)."""
+        the sooner it is synthesised (``SynthGate``). Whoever takes one
+        either synthesises with it or gives it back
+        (``SynthGate.release()``)."""
         self._ensure_synth_state()
-        return next(self._synth_orders)
+        return self._synth_gate.reserve()
 
     def _synth_key(self, utterance: str, ctxt: Any) -> Tuple[str, str]:
         """The TTS cache's own identity of a sentence: voice (plugin, voice,
@@ -650,6 +715,24 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         self._ensure_synth_state()
         if order is None:
             order = self._next_synth_order()
+        try:
+            return self._synth_shared_in_order(utterance, ctxt, prefetch, order)
+        finally:
+            self._synth_gate.release(order)
+
+    def _synth_shared_in_order(self, utterance: str, ctxt: Any, prefetch: bool,
+                               order: int) -> Optional[str]:
+        """``_synth_shared()`` with the caller's place taken.
+
+        Args:
+            utterance: The sentence to speak, after dialog transformers.
+            ctxt: The TTS plugin's context for this request (voice, language).
+            prefetch: True when nobody has asked for the audio yet.
+            order: The caller's place among syntheses (``SynthGate``).
+
+        Returns:
+            Optional[str]: As ``_synth_shared()``.
+        """
         key = self._synth_key(utterance, ctxt)
         timeout = float(self.config.get("tts_join_timeout", SYNTH_JOIN_TIMEOUT))
         started = time.monotonic()
@@ -671,6 +754,8 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             if prefetch:
                 return shared.wav
 
+            # waiting on another synthesis: the places after this one go on
+            self._synth_gate.release(order)
             ran = "prefetched" if shared.prefetched else "running"
             remaining = max(0.0, timeout - (time.monotonic() - started))
             if shared.done.wait(remaining) and shared.error is None and shared.wav:
@@ -895,10 +980,11 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                     self._prefetch_pool = ThreadPoolExecutor(
                         max_workers=max(1, workers), thread_name_prefix="tts-prefetch")
                 pool = self._prefetch_pool
+            order = self._next_synth_order()
             try:
-                pool.submit(self._prefetch, self._synth_message_for(message, client),
-                            self._next_synth_order())
+                pool.submit(self._prefetch, self._synth_message_for(message, client), order)
             except Exception as e:
+                self._synth_gate.release(order)
                 with self._synths_lock:
                     self._prefetch_pending -= 1
                 LOG.warning(f"TTS prefetch not started: {e}")
@@ -924,6 +1010,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         except Exception as e:
             LOG.warning(f"TTS prefetch failed: {e}")
         finally:
+            self._synth_gate.release(order)
             with self._synths_lock:
                 self._prefetch_pending -= 1
 
@@ -1293,6 +1380,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             pooled: True on an answer thread (counted in ``_answers_pending``).
             order: The request's place among syntheses (``SynthGate``).
         """
+        self._ensure_synth_state()
         payload = None
         try:
             lang = get_message_lang(message)
@@ -1309,6 +1397,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         except Exception as e:
             LOG.exception(f"speak:synth for {client.peer} failed: {e}")
         finally:
+            self._synth_gate.release(order)
             try:
                 self._deliver_answer(client, ticket, payload)
             finally:

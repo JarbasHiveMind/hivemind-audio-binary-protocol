@@ -136,7 +136,10 @@ sentence (the TTS cache key), shared by every caller. At most
 `tts_synth_concurrency` (1) syntheses run at once (`SynthGate`), the sentence
 seen first going first: the TTS engine uses every core it has, so a later
 sentence synthesised at the same time would only slow the first one, the one
-the listener waits for. The satellite's
+the listener waits for. A sentence's place is taken when it is seen, on the
+agent bus thread (`SynthGate.reserve()`); its thread may reach the gate after
+a later sentence's, so a free slot waits up to `SYNTH_ORDER_GRACE` (0.2 s)
+for an earlier place still on its way. The satellite's
 `speak:synth` therefore either takes the finished file or waits for the
 synthesis already running; it never starts a second one. A prefetch that
 finds the sentence already synthesised or running returns at once, so the

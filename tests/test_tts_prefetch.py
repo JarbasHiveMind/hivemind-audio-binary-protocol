@@ -458,6 +458,81 @@ def test_the_synth_gate_lets_the_earliest_waiter_go_first():
     assert ran == [0, 3, 4, 5]
 
 
+def _enter_in_turn(gate, order, ran, delay=0.0):
+    """A thread that reaches ``gate.turn(order)`` after ``delay`` seconds."""
+    def run():
+        time.sleep(delay)
+        with gate.turn(order):
+            ran.append(order)
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
+
+
+def test_the_synth_gate_waits_for_an_earlier_place_still_on_its_way():
+    """Two prefetch threads start together; the second sentence's thread
+    can reach the gate first. The first sentence still goes first."""
+    from hivemind_audio_binary_protocol.protocol import SynthGate
+    gate, ran = SynthGate(1), []
+    first, second = gate.reserve(), gate.reserve()
+
+    threads = [_enter_in_turn(gate, second, ran), _enter_in_turn(gate, first, ran, delay=0.05)]
+    for t in threads:
+        t.join(5)
+    assert ran == [first, second]
+
+
+def test_the_synth_gate_waits_for_a_missing_place_only_briefly():
+    from hivemind_audio_binary_protocol.protocol import SynthGate
+    gate, ran = SynthGate(1, grace=0.2), []
+    gate.reserve()  # never comes
+    late = gate.reserve()
+
+    started = time.monotonic()
+    _enter_in_turn(gate, late, ran).join(5)
+    waited = time.monotonic() - started
+    assert ran == [late] and 0.15 <= waited < 1.0, waited
+
+    started = time.monotonic()
+    _enter_in_turn(gate, gate.reserve(), ran).join(5)
+    assert time.monotonic() - started < 0.1, "a place that missed its turn was waited for twice"
+
+
+def test_a_released_place_is_not_waited_for():
+    from hivemind_audio_binary_protocol.protocol import SynthGate
+    gate, ran = SynthGate(1, grace=5.0), []
+    skipped, late = gate.reserve(), gate.reserve()
+
+    thread = _enter_in_turn(gate, late, ran)
+    time.sleep(0.05)
+    started = time.monotonic()
+    gate.release(skipped)
+    thread.join(5)
+    assert ran == [late] and time.monotonic() - started < 0.5
+
+
+def test_a_reply_starts_with_its_first_sentence_whichever_thread_comes_first(cache_dir):
+    """The first sentence's prefetch thread is slower to reach the TTS (its
+    dialog transformers take longer); the second sentence must not take the
+    engine first."""
+    tts = CountingTTS(cache_dir)
+    board = Client()
+    proto = make_protocol(tts, [board])
+    transform = proto.transform_dialogs
+
+    def slow_first(utterance, lang):
+        if utterance == "One.":
+            time.sleep(0.05)
+        return transform(utterance, lang)
+
+    proto.transform_dialogs = slow_first
+    for sentence in ("One.", "Two.", "Three."):
+        proto.agent_protocol.bus.emit(reply_speak(utterance=sentence))
+    wait_for(lambda: proto._prefetch_pending == 0)
+
+    assert [c[0] for c in tts.calls] == ["One.", "Two.", "Three."]
+
+
 def test_a_sentence_under_both_spellings_does_not_hold_a_prefetch_thread(cache_dir):
     """Each sentence of a reply arrives under both bus names. The duplicate of
     sentence A must not sit on the second prefetch thread waiting for A while
