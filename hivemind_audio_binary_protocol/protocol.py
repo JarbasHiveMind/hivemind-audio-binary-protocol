@@ -539,12 +539,25 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                 (``_next_synth_order()``); taken now when not given.
 
         Returns:
-            str: Path to the generated audio file.
+            str: Path to the generated audio file. Usually the TTS plugin's
+            cache file, as before. A request that stopped waiting for a
+            synthesis still running gets a file made for it only
+            (``_synth_private()``): that file is the caller's, and nothing
+            here deletes it.
         """
         utterance = message.data['utterance']
         ctxt = self.plugins.tts._get_ctxt({"message": message})
-        wav = self._synth_shared(utterance, ctxt, order=order)
-        return self.transform_tts_audio(str(wav))
+        wav = str(self._synth_shared(utterance, ctxt, order=order))
+        try:
+            path = self.transform_tts_audio(wav)
+        except BaseException:
+            self._discard_private(wav)
+            raise
+        if path == wav:
+            self._hand_over_private(wav)
+        else:  # the caller gets the transformed copy: the private source is spent
+            self._discard_private(wav)
+        return path
 
     # one synthesis per sentence and voice, shared
     def _ensure_synth_state(self) -> None:
@@ -742,6 +755,16 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             paths = self._private_wavs.pop(wav, None)
         for path in paths or ():
             _unlink_quietly(path)
+
+    def _hand_over_private(self, wav: str) -> None:
+        """Stop tracking ``wav`` without deleting it: ``get_tts()`` gave it
+        to its caller.
+
+        Args:
+            wav: A path ``_synth_shared()`` returned.
+        """
+        with self._synths_lock:
+            self._private_wavs.pop(wav, None)
 
     def _read_tts(self, message: Message, order: Optional[int] = None) -> Tuple[bytes, str]:
         """Synthesise ``message``'s utterance like ``get_tts()`` and read the

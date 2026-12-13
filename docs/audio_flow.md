@@ -167,7 +167,8 @@ completes the answer ahead sends it. An answer still owed `tts_join_timeout`
 after it was asked lets the ones behind it go, and is sent when it comes. A
 request that fails is logged and lets the next one go. A file made for one
 request only (`_synth_private()`) is deleted once read (`_read_tts()`), or
-when its synthesis fails.
+when its synthesis or transformation fails. `get_tts()` hands such a file to
+its caller, who deletes it.
 
 ```
 OVOS skill → speak ──┬─ forwarded to the client ─→ client → speak:synth ─┐

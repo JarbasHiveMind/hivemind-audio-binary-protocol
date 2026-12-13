@@ -26,7 +26,7 @@ from ovos_utils.fakebus import FakeBus
 from hivemind_audio_binary_protocol.protocol import AudioBinaryProtocol, PluginOptions
 
 PEER = "Thalovant Mini 7E8D::mini-session"
-SENTENCE = "Il est trois heures dix, Gaëtan."
+SENTENCE = "Il est trois heures dix, Zoé Bérubé."
 
 
 class CountingTTS(TTS):
@@ -521,6 +521,69 @@ def test_a_failed_private_synthesis_leaves_no_file(cache_dir):
 
     assert not tts_audio(board)
     assert not os.path.exists(tts.files[1]), "the failed request's own file was left behind"
+
+
+def _private_get_tts(cache_dir, transform=None):
+    """Call ``get_tts`` while the shared synthesis of the sentence is still
+    running, so the call synthesises into a file of its own."""
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()
+    board = Client()
+    proto = make_protocol(tts, [board], config={"tts_join_timeout": 0.2, "tts_synth_concurrency": 2})
+    if transform is not None:
+        proto.tts_transformers = MagicMock(plugins=[object()])
+        proto.tts_transformers.transform.side_effect = transform
+    proto.agent_protocol.bus.emit(reply_speak())
+    assert tts.started.wait(5)
+    result: dict = {}
+
+    def call():
+        try:
+            result["path"] = proto.get_tts(board_synth(board))
+        except Exception as e:
+            result["error"] = e
+
+    caller = threading.Thread(target=call)
+    caller.start()
+    wait_for(lambda: len(tts.calls) == 2)
+    tts.gate.set()
+    caller.join(5)
+    wait_for(lambda: proto._prefetch_pending == 0)
+    return proto, tts, result
+
+
+def test_get_tts_hands_a_private_file_to_its_caller(cache_dir):
+    proto, tts, result = _private_get_tts(cache_dir)
+
+    assert result["path"] == tts.files[1]
+    assert os.path.exists(result["path"]), "the caller's file was deleted"
+    assert proto._private_wavs == {}, "a file handed to the caller is still tracked"
+
+
+def test_get_tts_deletes_a_private_file_when_the_transformer_fails(cache_dir):
+    def explode(path):
+        raise RuntimeError("transformer failed")
+
+    proto, tts, result = _private_get_tts(cache_dir, transform=explode)
+
+    assert isinstance(result.get("error"), RuntimeError)
+    assert not os.path.exists(tts.files[1]), "the private file outlived a failed transformation"
+    assert proto._private_wavs == {}
+    assert os.path.exists(tts.files[0]), "the shared cache file was deleted"
+
+
+def test_get_tts_deletes_a_private_file_once_transformed(cache_dir, tmp_path):
+    out = tmp_path / "transformed.wav"
+
+    def transform(path):
+        out.write_bytes(open(path, "rb").read())
+        return str(out), {}
+
+    proto, tts, result = _private_get_tts(cache_dir, transform=transform)
+
+    assert result["path"] == str(out)
+    assert not os.path.exists(tts.files[1]), "the private source outlived its transformed copy"
+    assert proto._private_wavs == {}
 
 
 def test_prefetch_transforms_the_sentence_in_the_language_the_request_will_use(cache_dir):
