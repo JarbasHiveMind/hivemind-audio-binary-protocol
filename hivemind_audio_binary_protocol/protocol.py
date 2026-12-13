@@ -69,6 +69,13 @@ SYNTH_JOIN_TIMEOUT = 30.0
 #: TTS plugin's own cache is off (seconds), and how many such results are kept.
 SYNTH_RESULT_TTL = 60.0
 SYNTH_RESULT_MAX = 256
+#: Threads that answer ``speak:synth`` requests. The agent bus calls its
+#: handlers one at a time on the thread that also forwards every bus message
+#: to the clients, so the synthesis must not run there.
+SYNTH_ANSWER_WORKERS = 4
+#: When this many answers are already queued, the next request is answered on
+#: the bus thread, as it was before answers had threads of their own.
+SYNTH_ANSWER_MAX_PENDING = 64
 
 
 @dataclass
@@ -496,6 +503,8 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         # answers leave in that order (see _take_synth_turn)
         self._synth_turns_cond = threading.Condition()
         self._synth_turns: Dict[str, SynthTurns] = {}
+        self._answer_pool: Optional[ThreadPoolExecutor] = None
+        self._answers_pending = 0
 
     def _synth_key(self, utterance: str, ctxt: Any) -> Tuple[str, str]:
         """The TTS cache's own identity of a sentence: voice (plugin, voice,
@@ -1035,11 +1044,50 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         """Answer a client's ``speak:synth`` with the sentence's WAV, as a
         binary ``TTS_AUDIO`` message, in the order the client asked.
 
+        Runs on the agent bus thread, which also forwards every bus message
+        to the clients (hivemind-ovos-agent-plugin calls its handlers one at
+        a time). So it only takes the request's place in the client's order,
+        here, in arrival order, and leaves the synthesis and the send to
+        ``_answer_speak_synth()`` on a thread of its own. The bus thread goes
+        on forwarding the reply's next sentences, and starting their prefetch,
+        meanwhile.
+
         Args:
             message: The client's ``speak:synth`` (``data.utterance``).
         """
         client = self.hm_protocol.clients[message.context["source"]]
         ticket = self._take_synth_turn(client.peer)
+        with self._synths_lock:
+            queued = self._answers_pending < SYNTH_ANSWER_MAX_PENDING
+            if queued:
+                self._answers_pending += 1
+                if self._answer_pool is None:
+                    self._answer_pool = ThreadPoolExecutor(
+                        max_workers=SYNTH_ANSWER_WORKERS, thread_name_prefix="tts-answer")
+                pool = self._answer_pool
+        if queued:
+            try:
+                pool.submit(self._answer_speak_synth, message, client, ticket, True)
+                return
+            except Exception as e:  # the pool is shut down: answer here
+                with self._synths_lock:
+                    self._answers_pending -= 1
+                LOG.warning(f"speak:synth answer thread unavailable: {e}")
+        else:
+            LOG.warning("speak:synth answers queue full, answering on the bus thread")
+        self._answer_speak_synth(message, client, ticket, False)
+
+    def _answer_speak_synth(self, message: Message, client: HiveMindClientConnection,
+                            ticket: int, pooled: bool) -> None:
+        """Synthesise (or take the shared synthesis of) a ``speak:synth``
+        sentence and send it once the client's earlier answers have left.
+
+        Args:
+            message: The client's ``speak:synth``.
+            client: The requesting connection.
+            ticket: The request's place in the client's order.
+            pooled: True on an answer thread (counted in ``_answers_pending``).
+        """
         try:
             lang = get_message_lang(message)
             self._remember_synth_lang(message)
@@ -1061,5 +1109,10 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                 LOG.warning(f"an earlier speak:synth of {client.peer} is still unanswered "
                             f"after {timeout}s, sending this one out of order")
             client.send(payload)
+        except Exception as e:
+            LOG.exception(f"speak:synth for {client.peer} failed: {e}")
         finally:
             self._end_synth_turn(client.peer, ticket)
+            if pooled:
+                with self._synths_lock:
+                    self._answers_pending -= 1

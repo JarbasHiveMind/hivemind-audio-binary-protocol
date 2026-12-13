@@ -145,12 +145,20 @@ running synthesis is still writing. A `speak` that is a client's own request
 (its source is a connected peer), one for a peer that is not connected, and
 one for a client that may not ask for audio start nothing.
 
+`handle_speak_synth()` runs on the agent bus thread, and that thread also
+forwards every bus message to the clients: hivemind-ovos-agent-plugin calls
+its handlers one at a time. So the handler only takes the request's place in
+the client's order, and `_answer_speak_synth()` synthesises and sends on a
+thread of its own (`SYNTH_ANSWER_WORKERS`, 4). Meanwhile the bus thread goes
+on forwarding the reply's next sentences and starting their prefetch. When
+`SYNTH_ANSWER_MAX_PENDING` (64) answers are already queued, the next one is
+answered on the bus thread.
+
 Answers leave in the order the client asked (`_take_synth_turn()`,
-`_wait_synth_turn()`, `_end_synth_turn()`). Requests run on several bus
-threads at once and a later, shorter sentence is often ready first, but a
-satellite plays audio in the order it arrives. An answer waits for the
-client's earlier ones, for at most `tts_join_timeout`; a request that fails
-lets the next one go.
+`_wait_synth_turn()`, `_end_synth_turn()`). A later, shorter sentence is
+often ready first, but a satellite plays audio in the order it arrives. An
+answer waits for the client's earlier ones for at most `tts_join_timeout`. A
+request that fails is logged and lets the next one go.
 
 ```
 OVOS skill → speak ──┬─ forwarded to the client ─→ client → speak:synth ─┐
