@@ -303,7 +303,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         self.agent_protocol.bus.on("speak:b64_audio", self.handle_speak_b64)
         self.agent_protocol.bus.on("speak:synth", self.handle_speak_synth)
 
-        # one synthesis at a time, in the order asked; one per sentence and voice
+        # sentences synthesised ahead of their speak:synth: one at a time, one per sentence and voice
         self._synth_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
         self._synths: Dict[Tuple[str, str], Future] = {}
         self._synths_lock = threading.Lock()
@@ -427,31 +427,38 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         """
         utterance = message.data['utterance']
         ctxt = self.plugins.tts._get_ctxt({"message": message})
-        try:
-            wav, _ = self._synth_once(utterance, ctxt).result(timeout=30)
-        except Exception as e:
-            LOG.warning(f"queued TTS failed ({e!r}), synthesising directly")
+        wav = None
+        with self._synths_lock:
+            ahead = self._synths.get(self._synth_key(utterance, ctxt))
+        # a prefetch still queued is cancelled and done here instead; one
+        # already running is the same work, so wait for it
+        if ahead is not None and not ahead.cancel():
+            try:
+                wav, _ = ahead.result()
+            except Exception as e:
+                LOG.warning(f"prefetched TTS failed ({e!r}), synthesising again")
+        if wav is None:
             wav, _ = self.plugins.tts.synth(utterance, ctxt)
         return self.transform_tts_audio(str(wav))
 
-    def _synth_once(self, utterance: str, ctxt: Any) -> Future:
-        """Queue the synthesis of ``utterance``, or return the one already
-        queued or running for the same sentence and voice.
+    @staticmethod
+    def _synth_key(utterance: str, ctxt: Any) -> Tuple[str, str]:
+        """The sentence and voice a synthesis is for, as the TTS cache keys it."""
+        return str(ctxt.tts_id), hash_sentence(utterance)
+
+    def _synth_ahead(self, utterance: str, ctxt: Any) -> None:
+        """Queue the synthesis of ``utterance`` unless one is already queued or
+        running for the same sentence and voice. One runs at a time.
 
         Args:
             utterance: The sentence, after dialog transformers.
             ctxt: The TTS plugin's context (voice, language).
-
-        Returns:
-            Future: Resolves to the TTS plugin's ``synth()`` result.
         """
-        key = (str(ctxt.tts_id), hash_sentence(utterance))
+        key = self._synth_key(utterance, ctxt)
         with self._synths_lock:
-            future = self._synths.get(key)
-            if future is not None:
-                return future
-            future = self._synth_pool.submit(self.plugins.tts.synth, utterance, ctxt)
-            self._synths[key] = future
+            if key in self._synths:
+                return
+            future = self._synths[key] = self._synth_pool.submit(self.plugins.tts.synth, utterance, ctxt)
 
         def forget(done: Future) -> None:
             with self._synths_lock:
@@ -459,13 +466,12 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                     del self._synths[key]
 
         future.add_done_callback(forget)
-        return future
 
     def handle_speak_prefetch(self, message: Message) -> None:
         """Queue a reply sentence's synthesis as the hub forwards it, when a
         client it goes to may ask for the audio with ``speak:synth``.
 
-        The client's later ``speak:synth`` then joins it (``_synth_once``)
+        The client's later ``speak:synth`` then joins it (``get_tts``)
         instead of starting the TTS one network round trip later.
 
         Args:
@@ -482,7 +488,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         # the request the client will send: same session, so the same voice
         synth = Message("speak:synth", {"utterance": utterance}, message.context)
         utterance, _ = self.transform_dialogs(utterance, get_message_lang(synth))
-        self._synth_once(utterance, self.plugins.tts._get_ctxt({"message": synth}))
+        self._synth_ahead(utterance, self.plugins.tts._get_ctxt({"message": synth}))
 
     def get_b64_tts(self, message: Optional[Message] = None) -> str:
         """

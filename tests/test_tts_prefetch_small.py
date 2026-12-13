@@ -19,8 +19,9 @@ from ovos_utils.fakebus import FakeBus
 
 from hivemind_audio_binary_protocol.protocol import AudioBinaryProtocol, PluginOptions
 
-PEER = "Thalovant Mini 7E8D::mini-session"
+PEER = "Thalovant Mini AB12::mini-session"
 SENTENCE = "Il est trois heures dix, Zoé Bérubé."
+OTHER = "Il fera beau à Saint-Zoé-des-Neiges."
 
 
 class CountingTTS(TTS):
@@ -80,16 +81,16 @@ def make_protocol(tts: TTS, client: Client, prefetch: bool = True) -> AudioBinar
     return proto
 
 
-def speak() -> Message:
+def speak(sentence: str = SENTENCE) -> Message:
     """A skill's reply, addressed back to the asking peer."""
-    return Message("speak", {"utterance": SENTENCE},
+    return Message("speak", {"utterance": sentence},
                    {"destination": [PEER], "source": "skills",
                     "session": {"session_id": "mini-session", "lang": "fr-FR"}})
 
 
-def synth() -> Message:
+def synth(sentence: str = SENTENCE) -> Message:
     """The board's request for the audio of that reply."""
-    return Message("speak:synth", {"utterance": SENTENCE, "lang": "fr-FR"},
+    return Message("speak:synth", {"utterance": sentence, "lang": "fr-FR"},
                    {"source": PEER, "destination": "audio",
                     "session": {"session_id": "mini-session", "lang": "fr-FR"}})
 
@@ -118,7 +119,7 @@ def test_speak_synth_joins_the_prefetch(cache_dir: str) -> None:
     asker.join(10)
     assert tts.calls == [SENTENCE]
     assert len(client.sent) == 1
-    assert proto._synths == {}  # the finished future removed itself
+    wait_for(lambda: not proto._synths)  # the finished future removes itself
 
 
 def test_failed_synthesis_falls_back_to_a_direct_call(cache_dir: str) -> None:
@@ -135,6 +136,27 @@ def test_failed_synthesis_falls_back_to_a_direct_call(cache_dir: str) -> None:
     asker.join(10)
     assert tts.calls == [SENTENCE, SENTENCE]
     assert len(client.sent) == 1
+
+
+def test_a_request_never_waits_behind_another_sentences_prefetch(cache_dir: str) -> None:
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()
+    client = Client()
+    proto = make_protocol(tts, client)
+    proto.agent_protocol.bus.emit(speak())  # runs, held open by the gate
+    wait_for(lambda: tts.calls == [SENTENCE])
+    proto.agent_protocol.bus.emit(speak(OTHER))  # queued behind it
+    wait_for(lambda: len(proto._synths) == 2)
+    asker = threading.Thread(target=proto.handle_speak_synth, args=(synth(OTHER),))
+    asker.start()
+    # the queued prefetch is cancelled and the request synthesises at once
+    wait_for(lambda: tts.calls == [SENTENCE, OTHER])
+    assert len(proto._synths) == 1
+    tts.gate.set()
+    asker.join(10)
+    assert len(client.sent) == 1
+    wait_for(lambda: not proto._synths)
+    assert tts.calls == [SENTENCE, OTHER]  # the cancelled prefetch never ran
 
 
 def test_no_prefetch_for_a_client_not_allowed_speak_synth(cache_dir: str) -> None:
