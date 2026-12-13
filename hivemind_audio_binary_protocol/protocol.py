@@ -53,6 +53,14 @@ def _is_supported_audio_format(sample_rate: int, sample_width: int) -> bool:
     return sample_rate == SAMPLE_RATE and sample_width == SAMPLE_WIDTH
 
 
+def _unlink_quietly(path: str) -> None:
+    """Delete ``path``, ignoring a file that is already gone."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 # A client that may ask for ``speak:synth`` gets every ``speak`` addressed to it
 # synthesised ahead (``tts_prefetch``), so its ``speak:synth`` for the same
 # sentence is answered from the TTS cache, or joins the synthesis already
@@ -142,15 +150,20 @@ class SynthGate:
 
 @dataclass
 class SynthTurns:
-    """One client's ``speak:synth`` requests still being answered.
+    """One client's ``speak:synth`` answers not sent yet, in the order asked.
 
-    Tickets are handed out in arrival order (``issued``); ``serving`` is the
-    oldest ticket not yet answered, and ``finished`` holds later tickets
-    already answered or failed.
+    ``pending`` holds the tickets in arrival order. An answer that is ready
+    before the ones ahead of it is parked in ``ready`` (``None`` for a failed
+    one), and the thread that finished it goes back to work; whoever
+    completes the head of ``pending`` sends every answer it unblocks
+    (``flushing`` marks that one thread). ``deadlines`` says how long the
+    head may hold the answers behind it.
     """
-    issued: int = 0
-    serving: int = 0
-    finished: set = field(default_factory=set)
+    pending: List[int] = field(default_factory=list)
+    ready: Dict[int, Optional[HiveMessage]] = field(default_factory=dict)
+    deadlines: Dict[int, float] = field(default_factory=dict)
+    flushing: bool = False
+    timer_for: Optional[int] = None
 
 
 class AudioCallbacks(ListenerCallbacks):
@@ -553,6 +566,10 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         # answers leave in that order (see _take_synth_turn)
         self._synth_turns_cond = threading.Condition()
         self._synth_turns: Dict[str, SynthTurns] = {}
+        self._synth_tickets = itertools.count()
+        # private synthesis files (_synth_private) still to delete, by the
+        # path a reader gets, with every path made for it
+        self._private_wavs: Dict[str, List[str]] = {}
         self._answer_pool: Optional[ThreadPoolExecutor] = None
         self._answers_pending = 0
         # syntheses run at most tts_synth_concurrency at once, earliest first
@@ -703,9 +720,50 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         ext = getattr(tts, "audio_ext", None) or "wav"
         fd, path = tempfile.mkstemp(prefix="tts-", suffix=f".{ext}")
         os.close(fd)
-        with self._synth_gate.turn(order):
-            wav, _ = tts.get_tts(utterance, path, **ctxt.synth_kwargs)
-        return str(wav)
+        try:
+            with self._synth_gate.turn(order):
+                wav, _ = tts.get_tts(utterance, path, **ctxt.synth_kwargs)
+        except BaseException:
+            _unlink_quietly(path)
+            raise
+        wav = str(wav)
+        with self._synths_lock:
+            self._private_wavs[wav] = sorted({path, wav})
+        return wav
+
+    def _discard_private(self, wav: str) -> None:
+        """Delete ``wav`` if ``_synth_private()`` made it: nobody else reads
+        it. A shared TTS cache file is never deleted.
+
+        Args:
+            wav: A path ``_synth_shared()`` returned.
+        """
+        with self._synths_lock:
+            paths = self._private_wavs.pop(wav, None)
+        for path in paths or ():
+            _unlink_quietly(path)
+
+    def _read_tts(self, message: Message, order: Optional[int] = None) -> Tuple[bytes, str]:
+        """Synthesise ``message``'s utterance like ``get_tts()`` and read the
+        audio, deleting the file afterwards when it was made for this caller
+        only (``_synth_private()``).
+
+        Args:
+            message: A message whose ``data.utterance`` is the sentence.
+            order: The caller's place among syntheses (``SynthGate``).
+
+        Returns:
+            Tuple[bytes, str]: The audio, and the path it was read from.
+        """
+        utterance = message.data['utterance']
+        ctxt = self.plugins.tts._get_ctxt({"message": message})
+        wav = str(self._synth_shared(utterance, ctxt, order=order))
+        try:
+            path = self.transform_tts_audio(wav)
+            with open(path, "rb") as f:
+                return f.read(), path
+        finally:
+            self._discard_private(wav)
 
     # prefetch
     def _synth_clients(self, message: Message) -> List[HiveMindClientConnection]:
@@ -856,10 +914,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         Returns:
             str: Base64-encoded TTS audio data.
         """
-        wav = self.get_tts(message)
-        # cast to str() to get a path, as it is a AudioFile object from tts cache
-        with open(wav, "rb") as f:
-            audio = f.read()
+        audio, _ = self._read_tts(message)
 
         s = time.monotonic()
         encoded = pybase64.b64encode(audio).decode("utf-8")
@@ -1057,63 +1112,99 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
     # answers in the order asked
     def _take_synth_turn(self, peer: str) -> int:
         """Give a client's ``speak:synth`` its place among that client's
-        requests still being answered.
+        answers not sent yet.
 
-        Requests are handled on several bus threads at once, and with shared
-        and prefetched syntheses a later sentence is often ready first. A
-        satellite plays the audio in the order it arrives (the WAV metadata
-        does not say which request it answers), so each answer waits for the
-        earlier ones (``_wait_synth_turn()``).
+        With shared and prefetched syntheses, a later sentence is often ready
+        first. A satellite plays the audio in the order it arrives (the WAV
+        metadata does not say which request it answers), so each answer
+        leaves after the earlier ones (``_deliver_answer()``).
 
         Args:
             peer: The requesting client's peer id.
 
         Returns:
-            int: The request's ticket, to pass to the other turn methods.
+            int: The request's ticket, unique across clients.
         """
         self._ensure_synth_state()
+        timeout = float(self.config.get("tts_join_timeout", SYNTH_JOIN_TIMEOUT))
         with self._synth_turns_cond:
             turns = self._synth_turns.setdefault(peer, SynthTurns())
-            ticket = turns.issued
-            turns.issued += 1
+            ticket = next(self._synth_tickets)
+            turns.pending.append(ticket)
+            turns.deadlines[ticket] = time.monotonic() + timeout
             return ticket
 
-    def _wait_synth_turn(self, peer: str, ticket: int, timeout: float) -> bool:
-        """Wait until every earlier request of this client is answered.
+    def _deliver_answer(self, client: HiveMindClientConnection, ticket: int,
+                        payload: Optional[HiveMessage]) -> None:
+        """Hand in a request's answer (``None`` when it failed) and send every
+        answer of the client that is now in order. Never waits for an
+        earlier answer: one not ready yet is parked, and sent by whoever
+        completes the answer ahead of it, or when that one's deadline
+        (``tts_join_timeout`` after it was asked) passes.
 
         Args:
-            peer: The requesting client's peer id.
-            ticket: This request's ticket from ``_take_synth_turn()``.
-            timeout: Seconds to wait at most.
-
-        Returns:
-            bool: False when an earlier answer is still owed after ``timeout``.
+            client: The requesting connection.
+            ticket: The request's ticket from ``_take_synth_turn()``.
+            payload: The binary ``TTS_AUDIO`` message, or ``None``.
         """
+        peer = client.peer
         with self._synth_turns_cond:
             turns = self._synth_turns.get(peer)
-            if turns is None:
-                return True
-            return self._synth_turns_cond.wait_for(
-                lambda: turns.serving >= ticket, timeout)
+            late = turns is None or ticket not in turns.pending
+            if not late:
+                turns.ready[ticket] = payload
+        if late:
+            if payload is not None:
+                LOG.warning(f"speak:synth answer for {peer} sent out of order, "
+                            f"after the ones behind it")
+                client.send(payload)
+            return
+        self._flush_answers(client)
 
-    def _end_synth_turn(self, peer: str, ticket: int) -> None:
-        """Mark a request answered (or failed) and let the next one go.
-
-        Args:
-            peer: The requesting client's peer id.
-            ticket: This request's ticket from ``_take_synth_turn()``.
-        """
+    def _flush_answers(self, client: HiveMindClientConnection) -> None:
+        """Send the client's answers that are next in order, one thread at a
+        time, then arrange for an overdue head to be given up on."""
+        peer = client.peer
         with self._synth_turns_cond:
             turns = self._synth_turns.get(peer)
-            if turns is None:
+            if turns is None or turns.flushing:
                 return
-            turns.finished.add(ticket)
-            while turns.serving in turns.finished:
-                turns.finished.discard(turns.serving)
-                turns.serving += 1
-            if turns.serving >= turns.issued:
-                self._synth_turns.pop(peer, None)
-            self._synth_turns_cond.notify_all()
+            turns.flushing = True
+        while True:
+            with self._synth_turns_cond:
+                if not turns.pending or turns.pending[0] not in turns.ready:
+                    turns.flushing = False
+                    if not turns.pending:
+                        if self._synth_turns.get(peer) is turns:
+                            self._synth_turns.pop(peer, None)
+                        return
+                    head = turns.pending[0]
+                    if turns.ready and turns.timer_for != head:
+                        turns.timer_for = head
+                        delay = max(0.0, turns.deadlines.get(head, 0.0) - time.monotonic())
+                        timer = threading.Timer(delay, self._give_up_on, args=(client, head))
+                        timer.daemon = True
+                        timer.start()
+                    return
+                ticket = turns.pending.pop(0)
+                turns.deadlines.pop(ticket, None)
+                payload = turns.ready.pop(ticket)
+            if payload is not None:
+                client.send(payload)
+
+    def _give_up_on(self, client: HiveMindClientConnection, ticket: int) -> None:
+        """An answer is still owed past its deadline: let the ones behind it
+        go. If it comes later, it is sent then (``_deliver_answer()``)."""
+        with self._synth_turns_cond:
+            turns = self._synth_turns.get(client.peer)
+            if turns is None or not turns.pending or turns.pending[0] != ticket \
+                    or ticket in turns.ready:
+                return
+            turns.pending.pop(0)
+            turns.deadlines.pop(ticket, None)
+        LOG.warning(f"an earlier speak:synth of {client.peer} is still unanswered "
+                    f"after its deadline, sending the ones behind it")
+        self._flush_answers(client)
 
     def handle_speak_synth(self, message: Message) -> None:
         """Answer a client's ``speak:synth`` with the sentence's WAV, as a
@@ -1121,11 +1212,12 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
 
         Runs on the agent bus thread, which also forwards every bus message
         to the clients (hivemind-ovos-agent-plugin calls its handlers one at
-        a time). So it only takes the request's place in the client's order,
-        here, in arrival order, and leaves the synthesis and the send to
+        a time). So it only takes the request's place in the client's order
+        and records the request's languages (``_remember_synth_lang()``),
+        here, in arrival order, and leaves the synthesis to
         ``_answer_speak_synth()`` on a thread of its own. The bus thread goes
-        on forwarding the reply's next sentences, and starting their prefetch,
-        meanwhile.
+        on forwarding the reply's next sentences, and starting their
+        prefetch, meanwhile.
 
         Args:
             message: The client's ``speak:synth`` (``data.utterance``).
@@ -1133,6 +1225,14 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         client = self.hm_protocol.clients[message.context["source"]]
         ticket = self._take_synth_turn(client.peer)
         order = self._next_synth_order()
+        self._remember_synth_lang(message)
+        claimed = threading.Lock()
+
+        def answer(pooled: bool) -> None:
+            # the queued job and the fallback below never both answer
+            if claimed.acquire(blocking=False):
+                self._answer_speak_synth(message, client, ticket, pooled, order)
+
         with self._synths_lock:
             queued = self._answers_pending < SYNTH_ANSWER_MAX_PENDING
             if queued:
@@ -1143,20 +1243,25 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                 pool = self._answer_pool
         if queued:
             try:
-                pool.submit(self._answer_speak_synth, message, client, ticket, True, order)
+                pool.submit(answer, True)
                 return
-            except Exception as e:  # the pool is shut down: answer here
+            except Exception as e:  # no answer thread: answer here
+                LOG.warning(f"speak:synth answer thread unavailable: {e}")
+                if not claimed.acquire(blocking=False):
+                    return  # queued after all, and already taken
                 with self._synths_lock:
                     self._answers_pending -= 1
-                LOG.warning(f"speak:synth answer thread unavailable: {e}")
-        else:
-            LOG.warning("speak:synth answers queue full, answering on the bus thread")
-        self._answer_speak_synth(message, client, ticket, False, order)
+                self._answer_speak_synth(message, client, ticket, False, order)
+                return
+        LOG.warning("speak:synth answers queue full, answering on the bus thread")
+        answer(False)
 
     def _answer_speak_synth(self, message: Message, client: HiveMindClientConnection,
                             ticket: int, pooled: bool, order: Optional[int] = None) -> None:
         """Synthesise (or take the shared synthesis of) a ``speak:synth``
-        sentence and send it once the client's earlier answers have left.
+        sentence and hand it to ``_deliver_answer()``, which sends it in the
+        client's order. The thread never waits for the client's earlier
+        answers.
 
         Args:
             message: The client's ``speak:synth``.
@@ -1165,14 +1270,11 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             pooled: True on an answer thread (counted in ``_answers_pending``).
             order: The request's place among syntheses (``SynthGate``).
         """
+        payload = None
         try:
             lang = get_message_lang(message)
-            self._remember_synth_lang(message)
-
             message.data["utterance"], context = self.transform_dialogs(message.data["utterance"], lang)
-            wav = self.get_tts(message, order)
-            with open(wav, "rb") as f:
-                bin_data = f.read()
+            bin_data, wav = self._read_tts(message, order)
             metadata = {"lang": lang,
                         "file_name": wav.split("/")[-1],
                         "utterance": message.data["utterance"]}
@@ -1181,15 +1283,12 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                                   payload=bin_data,
                                   metadata=metadata,
                                   bin_type=HiveMindBinaryPayloadType.TTS_AUDIO)
-            timeout = float(self.config.get("tts_join_timeout", SYNTH_JOIN_TIMEOUT))
-            if not self._wait_synth_turn(client.peer, ticket, timeout):
-                LOG.warning(f"an earlier speak:synth of {client.peer} is still unanswered "
-                            f"after {timeout}s, sending this one out of order")
-            client.send(payload)
         except Exception as e:
             LOG.exception(f"speak:synth for {client.peer} failed: {e}")
         finally:
-            self._end_synth_turn(client.peer, ticket)
-            if pooled:
-                with self._synths_lock:
-                    self._answers_pending -= 1
+            try:
+                self._deliver_answer(client, ticket, payload)
+            finally:
+                if pooled:
+                    with self._synths_lock:
+                        self._answers_pending -= 1
