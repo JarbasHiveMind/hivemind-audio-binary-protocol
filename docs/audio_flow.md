@@ -88,6 +88,25 @@ This mode does **not** trigger the WakeWord pipeline and does **not** inject an
 utterance into the bus. Use it when the satellite only needs a transcription without
 triggering skills.
 
+### STT thread
+
+`hivemind-core` calls the binary handlers on its transport thread, the one
+that reads and writes every connection of the hub. Both one-shot handlers only
+check the stated format there; the transcription itself runs on the plugin's
+STT thread (`SerialWorker`, started by `_stt_worker()` on first use). The
+transport goes on serving the other connections while the STT runs: their
+messages are read and the audio sent to them is written.
+
+One thread runs the transcriptions one at a time, in the order the frames
+arrived, as the transport thread did, so a client gets its replies in the
+order it sent its audio. When `STT_MAX_PENDING` (8) requests already wait, the
+transport thread blocks on the next one until the STT thread takes one, so a
+peer can not queue unbounded audio. An STT failure is answered rather than
+raised (raising made `hivemind-core` close the connection with 1011): a
+transcription request gets `recognizer_loop:transcribe.response` with
+`"transcriptions": []` and `"error": "stt_failed"`, a handle request gets
+`recognizer_loop:speech.recognition.unknown` with `"error": "stt_failed"`.
+
 ## STT handle request (one-shot + bus injection)
 
 Like transcription, but after STT the plugin:

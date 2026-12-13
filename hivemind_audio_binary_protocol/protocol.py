@@ -7,7 +7,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from queue import Queue
-from typing import Dict, Any, List, Tuple, Optional, Union
+from typing import Callable, Dict, Any, List, Tuple, Optional, Union
 
 import pybase64
 from hivemind_bus_client.message import HiveMessage, HiveMessageType, HiveMindBinaryPayloadType
@@ -106,6 +106,56 @@ class AudioCallbacks(ListenerCallbacks):
         LOG.info(f"STT: {utterance}")
         cls.bus.emit(Message("recognizer_loop:utterance",
                              {"utterances": [utterance], "lang": lang}))
+
+
+#: Binary STT requests waiting for the STT thread. When this many wait, the
+#: transport thread that delivers the next one blocks until one is taken, as
+#: it did when it ran the STT itself: a peer can not queue unbounded audio.
+STT_MAX_PENDING = 8
+
+
+class SerialWorker:
+    """Runs jobs one at a time, in the order they were given, on a daemon
+    thread of its own.
+
+    Binary STT requests are handed here by the transport thread that decoded
+    them (hivemind-core calls ``handle_binary_message`` on it), so the
+    transport goes back to reading and writing every connection while the
+    STT runs. One thread keeps the STT plugin's calls as serial as they were
+    on the transport thread, and keeps a client's transcriptions in the
+    order it sent its audio.
+    """
+
+    def __init__(self, name: str, max_pending: int = STT_MAX_PENDING) -> None:
+        """
+        Args:
+            name: The worker thread's name.
+            max_pending: Jobs that may wait; ``submit`` blocks beyond that.
+        """
+        self._jobs: "Queue[Callable[[], None]]" = Queue(maxsize=max_pending)
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def submit(self, job: Callable[[], None]) -> None:
+        """Queue ``job``; blocks while ``max_pending`` jobs already wait."""
+        self._jobs.put(job)
+
+    def join(self) -> None:
+        """Wait until every job given so far has run."""
+        self._jobs.join()
+
+    def _run(self) -> None:
+        while True:
+            job = self._jobs.get()
+            try:
+                job()
+            except Exception as e:  # a job reports its own failure
+                LOG.exception(f"binary STT job failed: {e}")
+            finally:
+                self._jobs.task_done()
+
+
+_STT_WORKER_LOCK = threading.Lock()
 
 
 @dataclass
@@ -598,14 +648,53 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                      "sample_rate": SAMPLE_RATE, "sample_width": SAMPLE_WIDTH})
         client.send(HiveMessage(HiveMessageType.BUS, payload=m))
 
+    def _stt_worker(self) -> SerialWorker:
+        """The thread that runs this protocol's binary STT requests, started
+        on first use."""
+        worker = getattr(self, "_stt_serial_worker", None)
+        if worker is None:
+            with _STT_WORKER_LOCK:
+                worker = getattr(self, "_stt_serial_worker", None)
+                if worker is None:
+                    worker = SerialWorker("binary-stt")
+                    self._stt_serial_worker = worker
+        return worker
+
+    def _run_stt(self, job: Callable[[], None], on_error: Callable[[], None],
+                 client: HiveMindClientConnection) -> None:
+        """Run ``job`` on the STT thread; on an exception, log it and run
+        ``on_error`` to tell the peer, instead of failing its connection.
+
+        Args:
+            job: Transcribes and replies.
+            on_error: Tells the peer nothing was transcribed.
+            client: The requesting connection, for the log.
+        """
+        def guarded() -> None:
+            try:
+                job()
+            except Exception as e:
+                LOG.exception(f"STT failed for {client.peer}: {e}")
+                try:
+                    on_error()
+                except Exception as e2:
+                    LOG.error(f"could not tell {client.peer} its STT failed: {e2}")
+
+        self._stt_worker().submit(guarded)
+
     def handle_stt_transcribe_request(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
                                       client: HiveMindClientConnection) -> None:
         """
         Transcribe binary audio and send a transcription response to the client.
-        
+
+        Called on the transport thread, which only checks the stated format
+        here: the transcription runs on the STT thread (``_run_stt``), so the
+        transport keeps serving every connection meanwhile.
+
         Construct an AudioData object from the provided bytes, run the configured STT engine,
         and emit a "recognizer_loop:transcribe.response" message containing the transcriptions
-        and language to the specified client.
+        and language to the specified client. An STT failure answers with no
+        transcriptions and ``"error": "stt_failed"``.
         
         Parameters:
             bin_data (bytes): Raw PCM/WAV audio bytes to transcribe.
@@ -618,6 +707,18 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         if not _is_supported_audio_format(sample_rate, sample_width):
             self._reject_audio_format(sample_rate, sample_width, client)
             return
+
+        def failed() -> None:
+            m = Message("recognizer_loop:transcribe.response",
+                        {"transcriptions": [], "lang": lang, "error": "stt_failed"})
+            client.send(HiveMessage(HiveMessageType.BUS, payload=m))
+
+        self._run_stt(lambda: self._transcribe_and_reply(bin_data, sample_rate, sample_width, lang, client),
+                      failed, client)
+
+    def _transcribe_and_reply(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
+                              client: HiveMindClientConnection) -> None:
+        """The STT thread's half of ``handle_stt_transcribe_request``."""
         audio = AudioData(bin_data, sample_rate, sample_width)
         audio, context = self.transform_audio(audio)
         if context.get("stt_lang") and not lang:
@@ -631,6 +732,11 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         """
         Handle STT utterance transcription and injection into the message bus.
 
+        Called on the transport thread, which only checks the stated format
+        here: the transcription runs on the STT thread (``_run_stt``). An STT
+        failure is answered like an empty transcription, with
+        ``recognizer_loop:speech.recognition.unknown``.
+
         Args:
             bin_data (bytes): Raw audio data.
             sample_rate (int): Sample rate of the audio.
@@ -642,6 +748,17 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         if not _is_supported_audio_format(sample_rate, sample_width):
             self._reject_audio_format(sample_rate, sample_width, client)
             return
+
+        def failed() -> None:
+            m = Message("recognizer_loop:speech.recognition.unknown", {"error": "stt_failed"})
+            client.send(HiveMessage(HiveMessageType.BUS, payload=m))
+
+        self._run_stt(lambda: self._transcribe_and_handle(bin_data, sample_rate, sample_width, lang, client),
+                      failed, client)
+
+    def _transcribe_and_handle(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
+                               client: HiveMindClientConnection) -> None:
+        """The STT thread's half of ``handle_stt_handle_request``."""
         audio = AudioData(bin_data, sample_rate, sample_width)
         audio, audio_context = self.transform_audio(audio)
         if audio_context.get("stt_lang") and not lang:
