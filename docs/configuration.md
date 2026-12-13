@@ -42,6 +42,10 @@ The plugin is configured under the `binary_protocol` key in
 | `metadata_transformers` | List of OVOS metadata transformer plugin names. |
 | `audio_transformers` | List of OVOS audio transformer plugin names applied before STT (an `AudioLanguageDetector` in the chain resolves a missing language). |
 | `tts_transformers` | List of OVOS tts transformer plugin names applied to synthesized audio (on a temp copy — the TTS cache is never mutated). |
+| `tts_prefetch` | Default `true`. Synthesise each `speak` (or `ovos.utterance.speak`) addressed to a client allowed `speak:synth` as soon as it is forwarded, so that client's `speak:synth` is answered from the finished or running synthesis ([TTS flow](audio_flow.md#synthesis-ahead-of-speaksynth-prefetch)). |
+| `tts_prefetch_workers` | Default `2`. Threads that synthesise ahead; the sentences of one reply run this many at a time. |
+| `tts_join_timeout` | Default `30`. Seconds a request waits for a synthesis of the same sentence already running before it synthesises on its own. |
+| `tts_result_ttl` | Default `60`. Seconds a finished synthesis stays shared by key, which matters when the TTS plugin's own cache is off. |
 
 Per-plugin settings come from the deployer configuration (mycroft.conf)
 section of the same name; the lists here select which plugins are enabled.

@@ -1,0 +1,372 @@
+"""TTS prefetch and shared synthesis.
+
+A client that may ask for ``speak:synth`` (a thin satellite such as a
+Thalovant Mini) receives each reply sentence as ``speak``, then asks the hub
+for its audio. Without prefetch the synthesis starts only when that request
+has made the round trip back; with prefetch it starts when the hub forwards
+the ``speak``, and the request takes the finished file or joins the running
+synthesis. Either way the sentence is synthesised once.
+
+The TTS here is a real ``ovos_plugin_manager`` TTS template (its cache, its
+context, its ``synth``) whose ``get_tts`` counts calls and can be held open,
+so every test asserts how many times the engine actually ran.
+"""
+import threading
+import time
+from unittest.mock import MagicMock
+
+import pytest
+from hivemind_bus_client.message import HiveMessageType, HiveMindBinaryPayloadType
+from ovos_bus_client.message import Message
+from ovos_bus_client.session import Session
+from ovos_plugin_manager.templates.tts import TTS, TTSContext
+from ovos_utils.fakebus import FakeBus
+
+from hivemind_audio_binary_protocol.protocol import AudioBinaryProtocol, PluginOptions
+
+PEER = "Thalovant Mini 7E8D::mini-session"
+SENTENCE = "Il est trois heures dix, Gaëtan."
+
+
+class CountingTTS(TTS):
+    """Writes a distinct WAV per call; ``gate`` holds a call open until set."""
+
+    made: list = []
+
+    def __init__(self, cache_dir: str, enable_cache: bool = True, fail_first: bool = False):
+        super().__init__(config={"preloaded_cache": cache_dir, "enable_cache": enable_cache})
+        CountingTTS.made.append(self)
+        self.calls: list = []
+        self.started = threading.Event()
+        self.gate = threading.Event()
+        self.gate.set()
+        self.fail_first = fail_first
+        self._lock = threading.Lock()
+
+    @property
+    def plugin_id(self) -> str:
+        return "counting-tts"
+
+    def get_tts(self, sentence, wav_file, lang=None, voice=None):
+        with self._lock:
+            self.calls.append((sentence, lang))
+            n = len(self.calls)
+        self.started.set()
+        assert self.gate.wait(10), "test gate never opened"
+        if self.fail_first and n == 1:
+            raise RuntimeError("phoonnx answered 500")
+        with open(wav_file, "wb") as f:
+            f.write(b"RIFF" + str(n).encode() + sentence.encode("utf-8"))
+        return wav_file, None
+
+
+class Client:
+    """The parts of a HiveMindClientConnection the protocol reads."""
+
+    def __init__(self, peer: str = PEER, allowed=("recognizer_loop:utterance", "speak:synth"),
+                 lang: str = "en-US", session_id: str = "mini-session"):
+        self.peer = peer
+        self.allowed_types = list(allowed)
+        self.is_admin = False
+        self.sess = Session(session_id=session_id, lang=lang)
+        self.sent: list = []
+
+    def send(self, message) -> None:
+        self.sent.append(message)
+
+
+@pytest.fixture
+def cache_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    import tempfile
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    # the plugin template keeps its caches per voice on the class
+    monkeypatch.setattr(TTSContext, "_caches", {})
+    yield str(tmp_path / "tts-cache")
+    # a failed test must not leave a synthesis thread held open
+    for tts in CountingTTS.made:
+        tts.gate.set()
+    CountingTTS.made.clear()
+
+
+def make_protocol(tts: TTS, clients: list, config: dict = None) -> AudioBinaryProtocol:
+    """A protocol built the way hivemind-core builds it, on a fake agent bus."""
+    agent = MagicMock()
+    agent.bus = FakeBus()
+    proto = AudioBinaryProtocol(
+        agent_protocol=agent,
+        plugins=PluginOptions(wakeword="dummy", tts=tts, stt=MagicMock(), vad=MagicMock()),
+        config={"hotwords": {"dummy": {"module": "stub"}}, **(config or {})},
+    )
+    proto.hm_protocol = MagicMock()
+    proto.hm_protocol.clients = {c.peer: c for c in clients}
+    return proto
+
+
+def reply_speak(utterance: str = SENTENCE, peer: str = PEER, lang: str = "fr-FR",
+                msg_type: str = "speak") -> Message:
+    """A skill's reply as ovos-core emits it: addressed back to the asking peer,
+    carrying the session of the question (here a French question)."""
+    return Message(msg_type, {"utterance": utterance, "lang": lang},
+                   {"destination": [peer], "source": "skills",
+                    "session": {"session_id": f"ns:{peer}", "lang": lang}})
+
+
+def board_synth(client: Client, utterance: str = SENTENCE, lang: str = "fr-FR") -> Message:
+    """The board's speak:synth after hivemind-core installed the session: the
+    connection's HELLO session overlaid with the one field the board sends
+    (session_id)."""
+    session = client.sess.serialize()
+    session["session_id"] = "ns:mini-session"
+    return Message("speak:synth", {"utterance": utterance, "lang": lang},
+                   {"source": client.peer, "destination": "audio", "session": session})
+
+
+def wait_for(predicate, timeout: float = 5.0) -> None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("condition not met in time")
+
+
+def tts_audio(client: Client) -> list:
+    return [m for m in client.sent
+            if m.msg_type == HiveMessageType.BINARY
+            and m.bin_type == HiveMindBinaryPayloadType.TTS_AUDIO]
+
+
+def test_speak_is_synthesised_ahead_and_the_request_takes_it(cache_dir):
+    tts = CountingTTS(cache_dir)
+    board = Client()
+    proto = make_protocol(tts, [board])
+
+    proto.agent_protocol.bus.emit(reply_speak())
+    wait_for(lambda: len(tts.calls) == 1)
+    wait_for(lambda: proto._prefetch_pending == 0)
+
+    proto.handle_speak_synth(board_synth(board))
+
+    assert len(tts.calls) == 1, "the request synthesised the sentence a second time"
+    (audio,) = tts_audio(board)
+    assert audio.payload.startswith(b"RIFF1"), "the request did not get the prefetched file"
+    assert audio.metadata["utterance"] == SENTENCE
+
+
+def test_the_current_spelling_is_synthesised_ahead_too(cache_dir):
+    """ovos-core with its legacy bus names off emits only ovos.utterance.speak."""
+    tts = CountingTTS(cache_dir)
+    board = Client()
+    proto = make_protocol(tts, [board])
+
+    proto.agent_protocol.bus.emit(reply_speak(msg_type="ovos.utterance.speak"))
+    wait_for(lambda: len(tts.calls) == 1)
+    wait_for(lambda: proto._prefetch_pending == 0)
+    proto.handle_speak_synth(board_synth(board))
+
+    assert len(tts.calls) == 1
+
+
+def test_both_spellings_of_one_reply_are_synthesised_once(cache_dir):
+    tts = CountingTTS(cache_dir)
+    board = Client()
+    proto = make_protocol(tts, [board])
+
+    proto.agent_protocol.bus.emit(reply_speak(msg_type="ovos.utterance.speak"))
+    proto.agent_protocol.bus.emit(reply_speak(msg_type="speak"))
+    wait_for(lambda: proto._prefetch_pending == 0)
+    proto.handle_speak_synth(board_synth(board))
+
+    assert len(tts.calls) == 1
+
+
+def test_request_joins_a_synthesis_still_running(cache_dir):
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()
+    board = Client()
+    proto = make_protocol(tts, [board])
+
+    proto.agent_protocol.bus.emit(reply_speak())
+    assert tts.started.wait(5)
+
+    answered = threading.Thread(target=proto.handle_speak_synth, args=(board_synth(board),))
+    answered.start()
+    time.sleep(0.2)
+    assert not tts_audio(board), "answered before the synthesis finished"
+    assert len(tts.calls) == 1, "the request started its own synthesis instead of joining"
+
+    tts.gate.set()
+    answered.join(5)
+    assert not answered.is_alive()
+    assert len(tts.calls) == 1
+    assert tts_audio(board)[0].payload.startswith(b"RIFF1")
+
+
+def test_prefetch_uses_the_voice_and_language_of_the_later_request(cache_dir):
+    """The question was French, the connection's session is English: the board's
+    speak:synth carries only its session id, so the TTS language is the
+    connection's. The prefetch must use the same, or it fills the wrong cache
+    entry and the request synthesises again."""
+    tts = CountingTTS(cache_dir)
+    board = Client(lang="en-US")
+    proto = make_protocol(tts, [board])
+
+    proto.agent_protocol.bus.emit(reply_speak(lang="fr-FR"))
+    wait_for(lambda: proto._prefetch_pending == 0)
+    proto.handle_speak_synth(board_synth(board, lang="fr-FR"))
+
+    assert len(tts.calls) == 1
+    assert tts.calls[0][1] == "en-US"
+
+
+def test_a_client_whose_session_is_called_default_keeps_its_language(cache_dir):
+    """hivemind-core namespaces a non-admin client's "default" session, so its
+    speak:synth reads the client's language, not the hub's default session."""
+    tts = CountingTTS(cache_dir)
+    board = Client(lang="de-DE", session_id="default")
+    proto = make_protocol(tts, [board])
+
+    proto.agent_protocol.bus.emit(reply_speak())
+    wait_for(lambda: proto._prefetch_pending == 0)
+    proto.handle_speak_synth(board_synth(board))
+
+    assert [c[1] for c in tts.calls] == ["de-DE"]
+
+
+def test_prefetch_learns_the_language_a_client_asks_in(cache_dir):
+    tts = CountingTTS(cache_dir)
+    board = Client(lang="en-US")
+    proto = make_protocol(tts, [board])
+
+    # this client sends its own session language with each request
+    first = board_synth(board, utterance="Bonjour.")
+    first.context["session"]["lang"] = "fr-FR"
+    proto.handle_speak_synth(first)
+
+    proto.agent_protocol.bus.emit(reply_speak())
+    wait_for(lambda: proto._prefetch_pending == 0)
+    second = board_synth(board)
+    second.context["session"]["lang"] = "fr-FR"
+    proto.handle_speak_synth(second)
+
+    assert [c[1] for c in tts.calls] == ["fr-FR", "fr-FR"]
+    assert len(tts.calls) == 2, "the second sentence was synthesised twice"
+
+
+def test_no_prefetch_for_a_client_that_cannot_ask_for_audio(cache_dir):
+    tts = CountingTTS(cache_dir)
+    phone = Client(allowed=("recognizer_loop:utterance",))
+    proto = make_protocol(tts, [phone])
+
+    proto.agent_protocol.bus.emit(reply_speak())
+    time.sleep(0.2)
+
+    assert tts.calls == []
+
+
+def test_no_prefetch_for_a_peer_that_is_not_connected_or_a_request(cache_dir):
+    tts = CountingTTS(cache_dir)
+    board = Client()
+    proto = make_protocol(tts, [board])
+
+    proto.agent_protocol.bus.emit(reply_speak(peer="Gone::x"))
+    request = reply_speak()
+    request.context["source"] = PEER  # a peer's own message on its way in
+    proto.agent_protocol.bus.emit(request)
+    proto.agent_protocol.bus.emit(Message("speak", {"utterance": SENTENCE}, {}))
+    time.sleep(0.2)
+
+    assert tts.calls == []
+
+
+def test_prefetch_can_be_switched_off(cache_dir):
+    tts = CountingTTS(cache_dir)
+    board = Client()
+    proto = make_protocol(tts, [board], config={"tts_prefetch": False})
+
+    proto.agent_protocol.bus.emit(reply_speak())
+    time.sleep(0.2)
+    assert tts.calls == []
+
+    proto.handle_speak_synth(board_synth(board))
+    assert len(tts.calls) == 1
+    assert len(tts_audio(board)) == 1
+
+
+def test_two_requests_for_one_sentence_share_one_synthesis(cache_dir):
+    """No prefetch involved: two clients ask for the same sentence at once."""
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()
+    first, second = Client(peer="a::1"), Client(peer="b::1")
+    proto = make_protocol(tts, [first, second], config={"tts_prefetch": False})
+
+    threads = [threading.Thread(target=proto.handle_speak_synth, args=(board_synth(c),))
+               for c in (first, second)]
+    threads[0].start()
+    assert tts.started.wait(5)
+    threads[1].start()
+    time.sleep(0.2)
+    tts.gate.set()
+    for t in threads:
+        t.join(5)
+
+    assert len(tts.calls) == 1
+    assert len(tts_audio(first)) == 1 and len(tts_audio(second)) == 1
+
+
+def test_a_failed_prefetch_does_not_fail_the_request(cache_dir):
+    tts = CountingTTS(cache_dir, fail_first=True)
+    board = Client()
+    proto = make_protocol(tts, [board])
+
+    proto.agent_protocol.bus.emit(reply_speak())
+    wait_for(lambda: proto._prefetch_pending == 0)
+    proto.handle_speak_synth(board_synth(board))
+
+    assert len(tts.calls) == 2, "the request should have synthesised after the failed prefetch"
+    assert tts_audio(board)[0].payload.startswith(b"RIFF2")
+
+
+def test_shared_result_serves_the_request_with_the_plugin_cache_off(cache_dir):
+    tts = CountingTTS(cache_dir, enable_cache=False)
+    board = Client()
+    proto = make_protocol(tts, [board])
+
+    proto.agent_protocol.bus.emit(reply_speak())
+    wait_for(lambda: proto._prefetch_pending == 0)
+    proto.handle_speak_synth(board_synth(board))
+
+    assert len(tts.calls) == 1
+
+
+def test_finished_results_expire(cache_dir):
+    tts = CountingTTS(cache_dir, enable_cache=False)
+    board = Client()
+    proto = make_protocol(tts, [board], config={"tts_result_ttl": 0})
+
+    proto.agent_protocol.bus.emit(reply_speak())
+    wait_for(lambda: proto._prefetch_pending == 0)
+    time.sleep(0.01)
+    proto.handle_speak_synth(board_synth(board))
+
+    assert len(tts.calls) == 2
+    assert len(proto._synths) == 1
+
+
+def test_a_reply_of_several_sentences_is_synthesised_in_parallel(cache_dir):
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()
+    board = Client()
+    proto = make_protocol(tts, [board])
+
+    for sentence in ("One.", "Two.", "Three."):
+        proto.agent_protocol.bus.emit(reply_speak(utterance=sentence))
+    wait_for(lambda: len(tts.calls) == 2)  # the default two threads
+    tts.gate.set()
+    wait_for(lambda: proto._prefetch_pending == 0)
+    for sentence in ("One.", "Two.", "Three."):
+        proto.handle_speak_synth(board_synth(board, utterance=sentence))
+
+    assert sorted(c[0] for c in tts.calls) == ["One.", "Three.", "Two."]
+    assert [a.metadata["utterance"] for a in tts_audio(board)] == ["One.", "Two.", "Three."]

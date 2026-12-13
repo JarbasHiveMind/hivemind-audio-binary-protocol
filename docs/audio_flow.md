@@ -116,6 +116,33 @@ with metadata: `{"lang": ..., "file_name": ..., "utterance": ...}`.
 
 `speak:b64_audio` returns a BUS message with `{"audio": "<base64>", ...}`.
 
+### Synthesis ahead of `speak:synth` (prefetch)
+
+A thin satellite receives each reply sentence as `speak` and then asks for its
+audio with `speak:synth`. That request reaches the hub one network round trip
+after the hub forwarded the sentence. With `tts_prefetch` on (the default), the
+plugin also listens for `speak` and `ovos.utterance.speak` on the agent bus
+(`handle_speak_prefetch()`): when one is addressed to a connected client whose `allowed_types`
+include `speak:synth`, the sentence is synthesised at once on a small thread
+pool, with the voice and language the client's later `speak:synth` will get
+(the connection's session, or the language its last `speak:synth` used), after
+the same dialog transformers.
+
+Every synthesis goes through `_synth_shared()`: one synthesis per voice and
+sentence (the TTS cache key), shared by every caller. The satellite's
+`speak:synth` therefore either takes the finished file or waits for the
+synthesis already running; it never starts a second one. A prefetch that
+failed is not reused: the request then synthesises on its own. A `speak`
+that is a client's own request (its source is a connected peer), one for a
+peer that is not connected, and one for a client that may not ask for audio
+start nothing.
+
+```
+OVOS skill → speak ──┬─ forwarded to the client ─→ client → speak:synth ─┐
+                     │                                                   │
+                     └─ dialog transformers → TTS synth (prefetch) ──────┴─ binary WAV → client
+```
+
 ## Base64 STT (b64 audio)
 
 A client can also send `recognizer_loop:b64_audio` as a regular BUS message

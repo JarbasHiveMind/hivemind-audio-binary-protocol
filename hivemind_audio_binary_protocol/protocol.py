@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from queue import Queue
 from typing import Dict, Any, List, Tuple, Optional, Union
@@ -24,6 +25,7 @@ from ovos_plugin_manager.templates.tts import TTS
 from ovos_plugin_manager.templates.vad import VADEngine
 from ovos_plugin_manager.tts import OVOSTTSFactory
 from ovos_plugin_manager.utils.audio import AudioData
+from ovos_plugin_manager.utils.tts_cache import hash_sentence
 from ovos_plugin_manager.vad import OVOSVADFactory
 from ovos_plugin_manager.wakewords import OVOSWakeWordFactory
 from ovos_simple_listener import SimpleListener, ListenerCallbacks
@@ -46,6 +48,41 @@ SAMPLE_WIDTH = 2
 
 def _is_supported_audio_format(sample_rate: int, sample_width: int) -> bool:
     return sample_rate == SAMPLE_RATE and sample_width == SAMPLE_WIDTH
+
+
+# A client that may ask for ``speak:synth`` gets every ``speak`` addressed to it
+# synthesised ahead (``tts_prefetch``), so its ``speak:synth`` for the same
+# sentence is answered from the TTS cache, or joins the synthesis already
+# running, instead of starting a new one after a network round trip.
+#: A reply sentence, under both spellings: ovos-core emits ``ovos.utterance.speak``
+#: and, while its legacy bus names are on, ``speak`` as well (one synthesis).
+PREFETCH_MSG_TYPES = ("speak", "ovos.utterance.speak")
+SYNTH_MSG_TYPE = "speak:synth"
+#: Default number of threads that synthesise ahead.
+PREFETCH_WORKERS = 2
+#: At most this many prefetches wait for a thread; more are not started.
+PREFETCH_MAX_PENDING = 32
+#: How long a ``speak:synth`` waits for a synthesis already running for the
+#: same sentence before it gives up and synthesises on its own (seconds).
+SYNTH_JOIN_TIMEOUT = 30.0
+#: How long a finished synthesis stays joinable by key, which matters when the
+#: TTS plugin's own cache is off (seconds), and how many such results are kept.
+SYNTH_RESULT_TTL = 60.0
+SYNTH_RESULT_MAX = 256
+
+
+@dataclass
+class SharedSynth:
+    """One synthesis of one sentence in one voice, shared by everyone who asks.
+
+    The first caller for a key owns it and runs the TTS plugin; every other
+    caller for the same key waits on ``done`` and takes the same file.
+    """
+    done: threading.Event = field(default_factory=threading.Event)
+    wav: Optional[str] = None
+    error: Optional[BaseException] = None
+    finished_at: float = 0.0
+    prefetched: bool = False
 
 
 class AudioCallbacks(ListenerCallbacks):
@@ -299,7 +336,13 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         self.agent_protocol.bus.on("recognizer_loop:b64_audio", self.handle_audio_b64)
         self.agent_protocol.bus.on("recognizer_loop:b64_transcribe", self.handle_transcribe_b64)
         self.agent_protocol.bus.on("speak:b64_audio", self.handle_speak_b64)
-        self.agent_protocol.bus.on("speak:synth", self.handle_speak_synth)
+        self.agent_protocol.bus.on(SYNTH_MSG_TYPE, self.handle_speak_synth)
+        # synthesise a reply's sentences ahead for the clients that will ask
+        # for them (speak:synth), as soon as the hub forwards them
+        self._ensure_synth_state()
+        if self.config.get("tts_prefetch", True):
+            for msg_type in PREFETCH_MSG_TYPES:
+                self.agent_protocol.bus.on(msg_type, self.handle_speak_prefetch)
 
     def add_listener(self, client: HiveMindClientConnection) -> None:
         """
@@ -417,8 +460,217 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         """
         utterance = message.data['utterance']
         ctxt = self.plugins.tts._get_ctxt({"message": message})
-        wav, _ = self.plugins.tts.synth(utterance, ctxt)
+        wav = self._synth_shared(utterance, ctxt)
         return self.transform_tts_audio(str(wav))
+
+    # one synthesis per sentence and voice, shared
+    def _ensure_synth_state(self) -> None:
+        """Create the shared-synthesis state once per instance.
+
+        Kept out of the dataclass fields so the constructor signature, which
+        hivemind-plugin-manager calls with keyword arguments, does not change.
+        """
+        if getattr(self, "_synths_lock", None) is not None:
+            return
+        self._synths_lock = threading.Lock()
+        self._synths: Dict[Tuple[str, str], SharedSynth] = {}
+        self._synth_langs: Dict[str, str] = {}
+        self._prefetch_pool: Optional[ThreadPoolExecutor] = None
+        self._prefetch_pending = 0
+
+    def _synth_key(self, utterance: str, ctxt: Any) -> Tuple[str, str]:
+        """The TTS cache's own identity of a sentence: voice (plugin, voice,
+        language) and the sentence's hash."""
+        return str(ctxt.tts_id), hash_sentence(utterance)
+
+    def _forget_old_synths(self, now: float) -> None:
+        """Drop finished results past their TTL, and the oldest beyond the cap.
+
+        Called with ``_synths_lock`` held.
+        """
+        ttl = float(self.config.get("tts_result_ttl", SYNTH_RESULT_TTL))
+        for key in [k for k, s in self._synths.items()
+                    if s.done.is_set() and now - s.finished_at > ttl]:
+            self._synths.pop(key, None)
+        finished = [(s.finished_at, k) for k, s in self._synths.items() if s.done.is_set()]
+        excess = len(finished) - SYNTH_RESULT_MAX
+        if excess > 0:
+            for _, key in sorted(finished)[:excess]:
+                self._synths.pop(key, None)
+
+    def _synth_shared(self, utterance: str, ctxt: Any, prefetch: bool = False) -> str:
+        """Synthesise ``utterance`` once, however many callers ask for it.
+
+        The first caller for a (voice, sentence) key runs the TTS plugin; a
+        caller that arrives while it runs waits for it and takes the same
+        file, and one that arrives later takes the finished file for
+        ``tts_result_ttl`` seconds (the plugin's own cache, when on, keeps it
+        longer). A failed or timed-out shared synthesis is not reused: the
+        caller then synthesises on its own, as it would have without sharing.
+
+        Args:
+            utterance: The sentence to speak, after dialog transformers.
+            ctxt: The TTS plugin's context for this request (voice, language).
+            prefetch: True when nobody has asked for the audio yet.
+
+        Returns:
+            str: Path to the synthesised audio file.
+        """
+        self._ensure_synth_state()
+        key = self._synth_key(utterance, ctxt)
+        now = time.monotonic()
+        with self._synths_lock:
+            self._forget_old_synths(now)
+            shared = self._synths.get(key)
+            reusable = shared is not None and (
+                not shared.done.is_set()
+                or (shared.error is None and shared.wav is not None
+                    and os.path.isfile(shared.wav)))
+            owner = not reusable
+            if owner:
+                shared = SharedSynth(prefetched=prefetch)
+                self._synths[key] = shared
+
+        if not owner:
+            timeout = float(self.config.get("tts_join_timeout", SYNTH_JOIN_TIMEOUT))
+            ran = "prefetched" if shared.prefetched else "running"
+            if shared.done.wait(timeout) and shared.error is None and shared.wav:
+                LOG.debug(f"TTS shared ({ran}, waited {time.monotonic() - now:.3f}s): {key[1]}")
+                return shared.wav
+            LOG.warning(f"TTS shared synthesis unusable ({ran}), synthesising again: {key[1]}")
+            wav, _ = self.plugins.tts.synth(utterance, ctxt)
+            return str(wav)
+
+        try:
+            wav, _ = self.plugins.tts.synth(utterance, ctxt)
+            shared.wav = str(wav)
+            return shared.wav
+        except BaseException as e:
+            shared.error = e
+            with self._synths_lock:
+                if self._synths.get(key) is shared:
+                    self._synths.pop(key, None)
+            raise
+        finally:
+            shared.finished_at = time.monotonic()
+            shared.done.set()
+
+    # prefetch
+    def _synth_clients(self, message: Message) -> List[HiveMindClientConnection]:
+        """The connected clients a ``speak`` is a reply to and that may ask
+        for its audio with ``speak:synth``.
+
+        Mirrors how the agent protocol delivers a response: to the peers its
+        destination names, never for a message whose source is a connected
+        peer (that is a request on its way in). Only a client whose
+        ``allowed_types`` admits ``speak:synth`` could ask for the audio, so
+        nobody else costs a synthesis.
+        """
+        clients = getattr(self.hm_protocol, "clients", None) or {}
+        destination = message.context.get("destination") or []
+        if not isinstance(destination, list):
+            destination = [destination]
+        source = message.context.get("source")
+        if isinstance(source, str) and source in clients:
+            return []
+        found = []
+        for peer in destination:
+            client = clients.get(peer) if isinstance(peer, str) else None
+            if client is None:
+                continue
+            if SYNTH_MSG_TYPE in (getattr(client, "allowed_types", None) or []):
+                found.append(client)
+        return found
+
+    def _synth_message_for(self, message: Message,
+                           client: HiveMindClientConnection) -> Message:
+        """The ``speak:synth`` this client is expected to send for ``message``.
+
+        hivemind-core gives a client's bus message the connection's session
+        (the one its HELLO set) overlaid with what the message declares, and
+        the TTS voice and language come from that session. A client that sent
+        ``speak:synth`` before is assumed to send the same language again;
+        otherwise the connection's session decides, as it does for a client
+        that names only its session id (a Thalovant Mini).
+        """
+        session = client.sess.serialize()
+        # hivemind-core gives a non-admin client's session id its own
+        # namespace, so even a client that declares "default" never reads the
+        # hub's default session; only the id's kind matters here (the session
+        # is read from the message unless the id is "default").
+        if not getattr(client, "is_admin", False) and session.get("session_id") == "default":
+            session["session_id"] = f"{client.peer}:default"
+        learned = self._synth_langs.get(client.peer)
+        if learned:
+            session["lang"] = learned
+        data = {"utterance": message.data["utterance"]}
+        if message.data.get("lang"):
+            data["lang"] = message.data["lang"]
+        return Message(SYNTH_MSG_TYPE, data,
+                       {"session": session, "source": client.peer,
+                        "destination": "audio"})
+
+    def _remember_synth_lang(self, message: Message) -> None:
+        """Note the language the TTS plugin takes from a client's own
+        ``speak:synth``, so the next prefetch for that client uses it too."""
+        self._ensure_synth_state()
+        source = message.context.get("source")
+        if not isinstance(source, str):
+            return
+        try:
+            lang = self.plugins.tts._get_ctxt({"message": message}).lang
+        except Exception:
+            return
+        if isinstance(lang, str) and lang:
+            self._synth_langs.pop(source, None)
+            if len(self._synth_langs) >= SYNTH_RESULT_MAX:
+                self._synth_langs.pop(next(iter(self._synth_langs)))
+            self._synth_langs[source] = lang
+
+    def handle_speak_prefetch(self, message: Message) -> None:
+        """Start synthesising a ``speak`` for the clients that will ask for it.
+
+        Runs on the agent bus thread, so it only queues the work. The result
+        lands in the TTS plugin's cache, and in the shared synthesis that the
+        client's ``speak:synth`` joins.
+        """
+        utterance = message.data.get("utterance")
+        if not isinstance(utterance, str) or not utterance.strip():
+            return
+        self._ensure_synth_state()
+        for client in self._synth_clients(message):
+            with self._synths_lock:
+                if self._prefetch_pending >= PREFETCH_MAX_PENDING:
+                    LOG.warning("TTS prefetch queue full, not synthesising ahead")
+                    return
+                self._prefetch_pending += 1
+                if self._prefetch_pool is None:
+                    workers = int(self.config.get("tts_prefetch_workers", PREFETCH_WORKERS))
+                    self._prefetch_pool = ThreadPoolExecutor(
+                        max_workers=max(1, workers), thread_name_prefix="tts-prefetch")
+                pool = self._prefetch_pool
+            try:
+                pool.submit(self._prefetch, self._synth_message_for(message, client))
+            except Exception as e:
+                with self._synths_lock:
+                    self._prefetch_pending -= 1
+                LOG.warning(f"TTS prefetch not started: {e}")
+
+    def _prefetch(self, synth_message: Message) -> None:
+        """Synthesise one sentence ahead, as ``handle_speak_synth`` would."""
+        try:
+            lang = get_message_lang(synth_message)
+            utterance, _ = self.transform_dialogs(synth_message.data["utterance"], lang)
+            ctxt = self.plugins.tts._get_ctxt({"message": synth_message})
+            start = time.monotonic()
+            self._synth_shared(utterance, ctxt, prefetch=True)
+            LOG.debug(f"TTS prefetched in {time.monotonic() - start:.3f}s for "
+                      f"{synth_message.context.get('source')}")
+        except Exception as e:
+            LOG.warning(f"TTS prefetch failed: {e}")
+        finally:
+            with self._synths_lock:
+                self._prefetch_pending -= 1
 
     def get_b64_tts(self, message: Optional[Message] = None) -> str:
         """
@@ -631,6 +883,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
     def handle_speak_synth(self, message: Message):
         client = self.hm_protocol.clients[message.context["source"]]
         lang = get_message_lang(message)
+        self._remember_synth_lang(message)
 
         message.data["utterance"], context = self.transform_dialogs(message.data["utterance"], lang)
         wav = self.get_tts(message)
