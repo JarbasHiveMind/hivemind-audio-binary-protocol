@@ -370,7 +370,9 @@ def test_finished_results_expire(cache_dir):
     assert len(proto._synths) == 1
 
 
-def test_a_reply_of_several_sentences_is_synthesised_in_parallel(cache_dir):
+def test_a_reply_is_synthesised_one_sentence_at_a_time_first_sentence_first(cache_dir):
+    """phoonnx uses every core it has: a second synthesis at the same time
+    only slows the first sentence, the one the listener waits for."""
     tts = CountingTTS(cache_dir)
     tts.gate.clear()
     board = Client()
@@ -378,7 +380,27 @@ def test_a_reply_of_several_sentences_is_synthesised_in_parallel(cache_dir):
 
     for sentence in ("One.", "Two.", "Three."):
         proto.agent_protocol.bus.emit(reply_speak(utterance=sentence))
-    wait_for(lambda: len(tts.calls) == 2)  # the default two threads
+    wait_for(lambda: len(tts.calls) == 1)
+    time.sleep(0.2)
+    assert [c[0] for c in tts.calls] == ["One."], "a later sentence ran beside the first"
+    tts.gate.set()
+    wait_for(lambda: proto._prefetch_pending == 0)
+    for sentence in ("One.", "Two.", "Three."):
+        ask(proto, board_synth(board, utterance=sentence))
+
+    assert [c[0] for c in tts.calls] == ["One.", "Two.", "Three."]
+    assert [a.metadata["utterance"] for a in tts_audio(board)] == ["One.", "Two.", "Three."]
+
+
+def test_a_reply_is_synthesised_in_parallel_when_allowed(cache_dir):
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()
+    board = Client()
+    proto = make_protocol(tts, [board], config={"tts_synth_concurrency": 2})
+
+    for sentence in ("One.", "Two.", "Three."):
+        proto.agent_protocol.bus.emit(reply_speak(utterance=sentence))
+    wait_for(lambda: len(tts.calls) == 2)  # the default two prefetch threads
     tts.gate.set()
     wait_for(lambda: proto._prefetch_pending == 0)
     for sentence in ("One.", "Two.", "Three."):
@@ -388,6 +410,52 @@ def test_a_reply_of_several_sentences_is_synthesised_in_parallel(cache_dir):
     assert [a.metadata["utterance"] for a in tts_audio(board)] == ["One.", "Two.", "Three."]
 
 
+def test_a_later_request_waits_behind_an_earlier_sentence(cache_dir):
+    """Sentence 3's own request (its prefetch not started yet) does not jump
+    ahead of sentence 2, which was seen first."""
+    tts = CountingTTS(cache_dir)
+    tts.holds["One."] = threading.Event()
+    board = Client()
+    proto = make_protocol(tts, [board], config={"tts_prefetch_workers": 1})
+
+    for sentence in ("One.", "Two.", "Three."):
+        proto.agent_protocol.bus.emit(reply_speak(utterance=sentence))
+    wait_for(lambda: len(tts.calls) == 1)
+    proto.handle_speak_synth(board_synth(board, utterance="Three."))
+    time.sleep(0.2)
+    tts.holds["One."].set()
+    wait_for(lambda: proto._prefetch_pending == 0 and board.peer not in proto._synth_turns)
+
+    assert [c[0] for c in tts.calls] == ["One.", "Two.", "Three."]
+
+
+def test_the_synth_gate_lets_the_earliest_waiter_go_first():
+    from hivemind_audio_binary_protocol.protocol import SynthGate
+    gate, ran = SynthGate(1), []
+    holder = threading.Event()
+
+    def first():
+        with gate.turn(0):
+            holder.wait(5)
+            ran.append(0)
+
+    def later(order):
+        with gate.turn(order):
+            ran.append(order)
+
+    threads = [threading.Thread(target=first)]
+    threads[0].start()
+    time.sleep(0.05)
+    for order in (5, 3, 4):
+        threads.append(threading.Thread(target=later, args=(order,)))
+        threads[-1].start()
+        time.sleep(0.05)
+    holder.set()
+    for t in threads:
+        t.join(5)
+    assert ran == [0, 3, 4, 5]
+
+
 def test_a_sentence_under_both_spellings_does_not_hold_a_prefetch_thread(cache_dir):
     """Each sentence of a reply arrives under both bus names. The duplicate of
     sentence A must not sit on the second prefetch thread waiting for A while
@@ -395,7 +463,7 @@ def test_a_sentence_under_both_spellings_does_not_hold_a_prefetch_thread(cache_d
     tts = CountingTTS(cache_dir)
     tts.gate.clear()
     board = Client()
-    proto = make_protocol(tts, [board])
+    proto = make_protocol(tts, [board], config={"tts_synth_concurrency": 2})
 
     for sentence in ("One.", "Two."):
         proto.agent_protocol.bus.emit(reply_speak(utterance=sentence, msg_type="speak"))
@@ -414,7 +482,7 @@ def test_a_request_that_stops_waiting_does_not_write_the_running_synthesis_file(
     tts = CountingTTS(cache_dir)
     tts.gate.clear()
     board = Client()
-    proto = make_protocol(tts, [board], config={"tts_join_timeout": 0.2})
+    proto = make_protocol(tts, [board], config={"tts_join_timeout": 0.2, "tts_synth_concurrency": 2})
 
     proto.agent_protocol.bus.emit(reply_speak())
     assert tts.started.wait(5)
@@ -478,7 +546,7 @@ def test_answers_leave_in_the_order_the_client_asked(cache_dir):
     tts = CountingTTS(cache_dir)
     tts.holds["One."] = threading.Event()
     board = Client()
-    proto = make_protocol(tts, [board])
+    proto = make_protocol(tts, [board], config={"tts_synth_concurrency": 2})
 
     proto.agent_protocol.bus.emit(reply_speak(utterance="One."))
     proto.agent_protocol.bus.emit(reply_speak(utterance="Two."))

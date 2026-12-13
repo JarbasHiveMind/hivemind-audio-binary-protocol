@@ -132,7 +132,11 @@ rewrites by language would otherwise make the prefetch and the request
 synthesise different sentences.
 
 Every synthesis goes through `_synth_shared()`: one synthesis per voice and
-sentence (the TTS cache key), shared by every caller. The satellite's
+sentence (the TTS cache key), shared by every caller. At most
+`tts_synth_concurrency` (1) syntheses run at once (`SynthGate`), the sentence
+seen first going first: the TTS engine uses every core it has, so a later
+sentence synthesised at the same time would only slow the first one, the one
+the listener waits for. The satellite's
 `speak:synth` therefore either takes the finished file or waits for the
 synthesis already running; it never starts a second one. A prefetch that
 finds the sentence already synthesised or running returns at once, so the

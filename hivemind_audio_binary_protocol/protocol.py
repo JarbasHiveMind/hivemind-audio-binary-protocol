@@ -1,3 +1,5 @@
+import heapq
+import itertools
 import os
 import queue
 import shutil
@@ -5,9 +7,10 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from queue import Queue
-from typing import Dict, Any, List, Tuple, Optional, Union
+from typing import Dict, Any, Iterator, List, Tuple, Optional, Union
 
 import pybase64
 from hivemind_bus_client.message import HiveMessage, HiveMessageType, HiveMindBinaryPayloadType
@@ -60,6 +63,11 @@ PREFETCH_MSG_TYPES = ("speak", "ovos.utterance.speak")
 SYNTH_MSG_TYPE = "speak:synth"
 #: Default number of threads that synthesise ahead.
 PREFETCH_WORKERS = 2
+#: Default number of syntheses this hub runs at once (``tts_synth_concurrency``).
+#: The TTS engine (phoonnx) uses every core it has, so a second synthesis at
+#: the same time only slows the first: the reply's first sentence is never
+#: shared with a later one. Syntheses wait in the order their sentences came.
+SYNTH_CONCURRENCY = 1
 #: At most this many prefetches wait for a thread; more are not started.
 PREFETCH_MAX_PENDING = 32
 #: How long a ``speak:synth`` waits for a synthesis already running for the
@@ -90,6 +98,46 @@ class SharedSynth:
     error: Optional[BaseException] = None
     finished_at: float = 0.0
     prefetched: bool = False
+
+
+class SynthGate:
+    """At most ``slots`` syntheses at once; the waiting one that came first
+    (lowest ``order``) goes next.
+
+    ``order`` comes from ``AudioBinaryProtocol._next_synth_order()``, taken on
+    the agent bus thread when a ``speak`` is seen or a ``speak:synth`` comes
+    in, so a reply's sentences are synthesised in the order they were said.
+    """
+
+    def __init__(self, slots: int) -> None:
+        """
+        Args:
+            slots: Syntheses allowed at once (at least 1).
+        """
+        self._cond = threading.Condition()
+        self._slots = max(1, slots)
+        self._busy = 0
+        self._waiting: List[int] = []
+
+    @contextmanager
+    def turn(self, order: int) -> Iterator[None]:
+        """Hold a slot for one synthesis, once every earlier waiter has one.
+
+        Args:
+            order: The synthesis's place; lower goes first.
+        """
+        with self._cond:
+            heapq.heappush(self._waiting, order)
+            while not (self._busy < self._slots and self._waiting[0] == order):
+                self._cond.wait()
+            heapq.heappop(self._waiting)
+            self._busy += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._busy -= 1
+                self._cond.notify_all()
 
 
 @dataclass
@@ -468,19 +516,21 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         transformed, _ = self.tts_transformers.transform(tmp_path)
         return transformed
 
-    def get_tts(self, message: Optional[Message] = None) -> str:
+    def get_tts(self, message: Optional[Message] = None, order: Optional[int] = None) -> str:
         """
         Generate TTS audio for the given utterance.
 
         Args:
             message (Message, optional): A Mycroft Message object containing the 'utterance' key.
+            order (int, optional): The request's place among syntheses
+                (``_next_synth_order()``); taken now when not given.
 
         Returns:
             str: Path to the generated audio file.
         """
         utterance = message.data['utterance']
         ctxt = self.plugins.tts._get_ctxt({"message": message})
-        wav = self._synth_shared(utterance, ctxt)
+        wav = self._synth_shared(utterance, ctxt, order=order)
         return self.transform_tts_audio(str(wav))
 
     # one synthesis per sentence and voice, shared
@@ -505,6 +555,15 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         self._synth_turns: Dict[str, SynthTurns] = {}
         self._answer_pool: Optional[ThreadPoolExecutor] = None
         self._answers_pending = 0
+        # syntheses run at most tts_synth_concurrency at once, earliest first
+        self._synth_orders = itertools.count()
+        self._synth_gate = SynthGate(int(self.config.get("tts_synth_concurrency", SYNTH_CONCURRENCY)))
+
+    def _next_synth_order(self) -> int:
+        """The next place among syntheses: the earlier a sentence was seen,
+        the sooner it is synthesised (``SynthGate``)."""
+        self._ensure_synth_state()
+        return next(self._synth_orders)
 
     def _synth_key(self, utterance: str, ctxt: Any) -> Tuple[str, str]:
         """The TTS cache's own identity of a sentence: voice (plugin, voice,
@@ -526,7 +585,8 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             for _, key in sorted(finished)[:excess]:
                 self._synths.pop(key, None)
 
-    def _synth_shared(self, utterance: str, ctxt: Any, prefetch: bool = False) -> Optional[str]:
+    def _synth_shared(self, utterance: str, ctxt: Any, prefetch: bool = False,
+                      order: Optional[int] = None) -> Optional[str]:
         """Synthesise ``utterance`` once, however many callers ask for it.
 
         The first caller for a (voice, sentence) key runs the TTS plugin; a
@@ -549,6 +609,8 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             utterance: The sentence to speak, after dialog transformers.
             ctxt: The TTS plugin's context for this request (voice, language).
             prefetch: True when nobody has asked for the audio yet.
+            order: The caller's place among syntheses (``SynthGate``); a
+                new one, after every earlier caller, when not given.
 
         Returns:
             Optional[str]: Path to the synthesised audio file. ``None`` only
@@ -556,6 +618,8 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             running.
         """
         self._ensure_synth_state()
+        if order is None:
+            order = self._next_synth_order()
         key = self._synth_key(utterance, ctxt)
         timeout = float(self.config.get("tts_join_timeout", SYNTH_JOIN_TIMEOUT))
         started = time.monotonic()
@@ -573,7 +637,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                     self._synths[key] = shared
 
             if owner:
-                return self._synth_owned(key, shared, utterance, ctxt)
+                return self._synth_owned(key, shared, utterance, ctxt, order)
             if prefetch:
                 return shared.wav
 
@@ -588,10 +652,10 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
 
         LOG.warning(f"TTS shared synthesis unusable after {time.monotonic() - started:.3f}s, "
                     f"synthesising into a file of its own: {key[1]}")
-        return self._synth_private(utterance, ctxt)
+        return self._synth_private(utterance, ctxt, order)
 
     def _synth_owned(self, key: Tuple[str, str], shared: SharedSynth,
-                     utterance: str, ctxt: Any) -> str:
+                     utterance: str, ctxt: Any, order: int) -> str:
         """Run the TTS plugin for a shared synthesis this caller owns, and
         publish the outcome to everyone waiting on it.
 
@@ -600,12 +664,14 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             shared: The entry this caller created for ``key``.
             utterance: The sentence to speak.
             ctxt: The TTS plugin's context (voice, language).
+            order: The caller's place among syntheses (``SynthGate``).
 
         Returns:
             str: Path to the synthesised audio file (the TTS cache's path).
         """
         try:
-            wav, _ = self.plugins.tts.synth(utterance, ctxt)
+            with self._synth_gate.turn(order):
+                wav, _ = self.plugins.tts.synth(utterance, ctxt)
             shared.wav = str(wav)
             return shared.wav
         except BaseException as e:
@@ -618,7 +684,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             shared.finished_at = time.monotonic()
             shared.done.set()
 
-    def _synth_private(self, utterance: str, ctxt: Any) -> str:
+    def _synth_private(self, utterance: str, ctxt: Any, order: int) -> str:
         """Synthesise into a temporary file no other synthesis writes.
 
         Used when a shared synthesis of the same sentence is still running:
@@ -628,6 +694,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         Args:
             utterance: The sentence to speak.
             ctxt: The TTS plugin's context (voice, language).
+            order: The caller's place among syntheses (``SynthGate``).
 
         Returns:
             str: Path to the synthesised audio file.
@@ -636,7 +703,8 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         ext = getattr(tts, "audio_ext", None) or "wav"
         fd, path = tempfile.mkstemp(prefix="tts-", suffix=f".{ext}")
         os.close(fd)
-        wav, _ = tts.get_tts(utterance, path, **ctxt.synth_kwargs)
+        with self._synth_gate.turn(order):
+            wav, _ = tts.get_tts(utterance, path, **ctxt.synth_kwargs)
         return str(wav)
 
     # prefetch
@@ -747,20 +815,27 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                         max_workers=max(1, workers), thread_name_prefix="tts-prefetch")
                 pool = self._prefetch_pool
             try:
-                pool.submit(self._prefetch, self._synth_message_for(message, client))
+                pool.submit(self._prefetch, self._synth_message_for(message, client),
+                            self._next_synth_order())
             except Exception as e:
                 with self._synths_lock:
                     self._prefetch_pending -= 1
                 LOG.warning(f"TTS prefetch not started: {e}")
 
-    def _prefetch(self, synth_message: Message) -> None:
-        """Synthesise one sentence ahead, as ``handle_speak_synth`` would."""
+    def _prefetch(self, synth_message: Message, order: int) -> None:
+        """Synthesise one sentence ahead, as ``handle_speak_synth`` would.
+
+        Args:
+            synth_message: The ``speak:synth`` the client is expected to send.
+            order: The sentence's place among syntheses, taken when its
+                ``speak`` was seen.
+        """
         try:
             lang = get_message_lang(synth_message)
             utterance, _ = self.transform_dialogs(synth_message.data["utterance"], lang)
             ctxt = self.plugins.tts._get_ctxt({"message": synth_message})
             start = time.monotonic()
-            if self._synth_shared(utterance, ctxt, prefetch=True) is None:
+            if self._synth_shared(utterance, ctxt, prefetch=True, order=order) is None:
                 LOG.debug("TTS prefetch skipped, the sentence is already being synthesised")
                 return
             LOG.debug(f"TTS prefetched in {time.monotonic() - start:.3f}s for "
@@ -1057,6 +1132,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         """
         client = self.hm_protocol.clients[message.context["source"]]
         ticket = self._take_synth_turn(client.peer)
+        order = self._next_synth_order()
         with self._synths_lock:
             queued = self._answers_pending < SYNTH_ANSWER_MAX_PENDING
             if queued:
@@ -1067,7 +1143,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                 pool = self._answer_pool
         if queued:
             try:
-                pool.submit(self._answer_speak_synth, message, client, ticket, True)
+                pool.submit(self._answer_speak_synth, message, client, ticket, True, order)
                 return
             except Exception as e:  # the pool is shut down: answer here
                 with self._synths_lock:
@@ -1075,10 +1151,10 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                 LOG.warning(f"speak:synth answer thread unavailable: {e}")
         else:
             LOG.warning("speak:synth answers queue full, answering on the bus thread")
-        self._answer_speak_synth(message, client, ticket, False)
+        self._answer_speak_synth(message, client, ticket, False, order)
 
     def _answer_speak_synth(self, message: Message, client: HiveMindClientConnection,
-                            ticket: int, pooled: bool) -> None:
+                            ticket: int, pooled: bool, order: Optional[int] = None) -> None:
         """Synthesise (or take the shared synthesis of) a ``speak:synth``
         sentence and send it once the client's earlier answers have left.
 
@@ -1087,13 +1163,14 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             client: The requesting connection.
             ticket: The request's place in the client's order.
             pooled: True on an answer thread (counted in ``_answers_pending``).
+            order: The request's place among syntheses (``SynthGate``).
         """
         try:
             lang = get_message_lang(message)
             self._remember_synth_lang(message)
 
             message.data["utterance"], context = self.transform_dialogs(message.data["utterance"], lang)
-            wav = self.get_tts(message)
+            wav = self.get_tts(message, order)
             with open(wav, "rb") as f:
                 bin_data = f.read()
             metadata = {"lang": lang,
