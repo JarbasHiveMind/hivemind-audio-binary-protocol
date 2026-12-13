@@ -80,10 +80,7 @@ This plugin handles three binary audio flows:
 | STT handle | Raw PCM audio | Triggers `recognizer_loop:utterance` on the bus | Client wants the hub to handle the utterance. |
 
 The bus triggers TTS (`speak:synth` or `speak:b64_audio`) and returns binary WAV audio
-or a Base64-encoded string to the client. A `speak` (or `ovos.utterance.speak`) addressed to a client allowed
-`speak:synth` is synthesised as soon as the hub forwards it, so that client's
-`speak:synth` takes the finished or running synthesis instead of starting a new one
-(`tts_prefetch`, see [docs/audio_flow.md](docs/audio_flow.md#synthesis-ahead-of-speaksynth-prefetch)).
+or a Base64-encoded string to the client.
 
 ## Configuration reference
 
@@ -102,7 +99,7 @@ The plugin's config block mirrors the OVOS plugin config convention. Each sub-pl
 | `metadata_transformers` | List of OVOS metadata transformer plugin names. |
 | `audio_transformers` | List of OVOS audio transformer plugin names applied to raw audio before STT. |
 | `tts_transformers` | List of OVOS tts transformer plugin names applied to synthesized audio after TTS. |
-| `tts_prefetch` | Synthesise a `speak` ahead for clients allowed `speak:synth` (default `true`). Tuning keys in [docs/configuration.md](docs/configuration.md). |
+| `tts_prefetch` | `false` by default. When `true`, a reply sentence (`speak`) is synthesised as soon as the hub forwards it to a client allowed `speak:synth`; that client's `speak:synth` then joins the running synthesis instead of starting it one round trip later. |
 
 If the config block is omitted, the plugin falls back to reading `mycroft.conf`
 (the standard OVOS configuration file) to select plugins.

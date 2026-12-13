@@ -116,69 +116,6 @@ with metadata: `{"lang": ..., "file_name": ..., "utterance": ...}`.
 
 `speak:b64_audio` returns a BUS message with `{"audio": "<base64>", ...}`.
 
-### Synthesis ahead of `speak:synth` (prefetch)
-
-A thin satellite receives each reply sentence as `speak` and then asks for its
-audio with `speak:synth`. That request reaches the hub one network round trip
-after the hub forwarded the sentence. With `tts_prefetch` on (the default), the
-plugin also listens for `speak` and `ovos.utterance.speak` on the agent bus
-(`handle_speak_prefetch()`): when one is addressed to a connected client whose `allowed_types`
-include `speak:synth`, the sentence is synthesised at once on a small thread
-pool, with the voice and language the client's later `speak:synth` will get
-(the connection's session, or the languages its last `speak:synth` resolved
-to), after the same dialog transformers. The reply's own `data.lang` is not
-used: a client asks in its own language, and a dialog transformer that
-rewrites by language would otherwise make the prefetch and the request
-synthesise different sentences.
-
-Every synthesis goes through `_synth_shared()`: one synthesis per voice and
-sentence (the TTS cache key), shared by every caller. At most
-`tts_synth_concurrency` (1) syntheses run at once (`SynthGate`), the sentence
-seen first going first: the TTS engine uses every core it has, so a later
-sentence synthesised at the same time would only slow the first one, the one
-the listener waits for. A sentence's place is taken when it is seen, on the
-agent bus thread (`SynthGate.reserve()`); its thread may reach the gate after
-a later sentence's, so a free slot waits up to `SYNTH_ORDER_GRACE` (0.2 s)
-for an earlier place still on its way. The satellite's
-`speak:synth` therefore either takes the finished file or waits for the
-synthesis already running; it never starts a second one. A prefetch that
-finds the sentence already synthesised or running returns at once, so the
-same sentence under both bus names never holds a prefetch thread that the
-next sentence needs. A prefetch that failed is not reused: the request then
-synthesises again. A request that has waited `tts_join_timeout` for a
-synthesis still running synthesises into a temporary file of its own
-(`_synth_private()`), never into the sentence's TTS cache file, which the
-running synthesis is still writing. A `speak` that is a client's own request
-(its source is a connected peer), one for a peer that is not connected, and
-one for a client that may not ask for audio start nothing.
-
-`handle_speak_synth()` runs on the agent bus thread, and that thread also
-forwards every bus message to the clients: hivemind-ovos-agent-plugin calls
-its handlers one at a time. So the handler only takes the request's place in
-the client's order and records the request's languages for the next prefetch
-(`_remember_synth_lang()`), in arrival order. `_answer_speak_synth()`
-synthesises on a thread of its own (`SYNTH_ANSWER_WORKERS`, 4). Meanwhile the
-bus thread goes on forwarding the reply's next sentences and starting their
-prefetch. When `SYNTH_ANSWER_MAX_PENDING` (64) answers are already queued, the
-next one is answered on the bus thread.
-
-Answers leave in the order the client asked (`_take_synth_turn()`,
-`_deliver_answer()`). A later, shorter sentence is often ready first, but a
-satellite plays audio in the order it arrives. An answer that is ready before
-the ones ahead of it is parked, and its thread goes back to work; whoever
-completes the answer ahead sends it. An answer still owed `tts_join_timeout`
-after it was asked lets the ones behind it go, and is sent when it comes. A
-request that fails is logged and lets the next one go. A file made for one
-request only (`_synth_private()`) is deleted once read (`_read_tts()`), or
-when its synthesis or transformation fails. `get_tts()` hands such a file to
-its caller, who deletes it.
-
-```
-OVOS skill → speak ──┬─ forwarded to the client ─→ client → speak:synth ─┐
-                     │                                                   │
-                     └─ dialog transformers → TTS synth (prefetch) ──────┴─ binary WAV → client
-```
-
 ## Base64 STT (b64 audio)
 
 A client can also send `recognizer_loop:b64_audio` as a regular BUS message
