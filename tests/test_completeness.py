@@ -10,6 +10,13 @@ from hivemind_audio_binary_protocol.completeness import (MEASURED_LANGS, STOPWOR
 from tests.test_stt_off_transport import PCM, bus_replies, make_client
 
 
+@pytest.fixture(autouse=True)
+def no_release_environment(monkeypatch):
+    """A variable exported in the shell must not decide what a test with its own config sees."""
+    monkeypatch.delenv("HIVEMIND_AUDIO_RELEASE_ON_COMPLETE", raising=False)
+    monkeypatch.delenv("HIVEMIND_AUDIO_RELEASE_LANGS", raising=False)
+
+
 @pytest.mark.parametrize("text,lang", [
     ("What time is it?", "en-US"),
     ("Please turn off the lights in the living room.", "en"),
@@ -180,7 +187,7 @@ def answer(text: str, config=None, lang: str = "en-US", confidence: float = 1.0)
     handler = ASRHandler(Host(SayingSTT(text, confidence), config))
     client = make_client()
     handler.handle_transcribe_request(PCM, 16000, 2, lang, client)
-    handler.worker().join()
+    handler.worker.join()
     reply, = bus_replies(client, "recognizer_loop:transcribe.response")
     assert all(m.msg_type == HiveMessageType.BUS for m in client.sent)
     return handler, reply.data
@@ -215,3 +222,23 @@ def test_the_flag_follows_the_language_list_and_the_confidence() -> None:
     assert data["complete"] is False                            # the STT is not sure the sentence ended
     _, data = answer("Quelle heure est-il ?", cfg, lang="fr-FR", confidence=0.95)
     assert data["complete"] is True
+
+
+def test_a_malformed_release_setting_is_ignored_while_the_feature_is_off_and_refused_when_it_is_on() -> None:
+    bad = {"release_min_words": "many", "release_min_confidence": "high", "release_langs": 7}
+    assert ReleasePolicy.from_config(bad, env={}) == ReleasePolicy(enabled=False)
+    assert ReleasePolicy.from_config({**bad, "release_on_complete": False}, env={}).enabled is False
+    with pytest.raises(ValueError):
+        ReleasePolicy.from_config({"release_on_complete": True, "release_min_words": "many"}, env={})
+    with pytest.raises(ValueError):
+        ReleasePolicy.from_config({"release_on_complete": True, "release_min_confidence": "high"}, env={})
+
+
+def test_the_stt_answers_normally_when_a_release_setting_is_malformed_and_the_feature_is_off() -> None:
+    _, data = answer("What time is it?", {"release_min_words": "many"})
+    assert "error" not in data and "complete" not in data and data["transcriptions"] == [("What time is it?", 1.0)]
+
+
+def test_the_environment_does_not_leak_into_a_test(monkeypatch) -> None:
+    import os
+    assert "HIVEMIND_AUDIO_RELEASE_ON_COMPLETE" not in os.environ and "HIVEMIND_AUDIO_RELEASE_LANGS" not in os.environ

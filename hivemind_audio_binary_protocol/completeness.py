@@ -234,8 +234,10 @@ class ReleasePolicy:
         ``release_min_words`` (2), ``release_require_punctuation`` (true) and ``release_min_confidence`` (0)."""
         env = os.environ if env is None else env
         enabled = cfg.get("release_on_complete", env.get("HIVEMIND_AUDIO_RELEASE_ON_COMPLETE", ""))
+        if not _truthy(enabled):
+            return cls(enabled=False)  # off: a malformed setting of a feature that is not used must not break the STT
         listed = _langs(cfg.get("release_langs") or env.get("HIVEMIND_AUDIO_RELEASE_LANGS", ""))
-        return cls(enabled=_truthy(enabled),
+        return cls(enabled=True,
                    langs=frozenset() if "*" in listed else (listed or MEASURED_LANGS),
                    min_words=int(cfg.get("release_min_words", 2)),
                    require_terminal=_truthy(cfg.get("release_require_punctuation", True)),
