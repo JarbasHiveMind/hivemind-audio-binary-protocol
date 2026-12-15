@@ -683,7 +683,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
 
     def _stt_worker(self) -> SerialWorker:
         """The thread that runs this protocol's binary STT requests, started on first use."""
-        return self.asr_handler.worker()
+        return self.asr_handler.worker
 
     def handle_stt_transcribe_request(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
                                       client: HiveMindClientConnection) -> None:
