@@ -4,7 +4,7 @@ import shutil
 import tempfile
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from queue import Queue
 from typing import Callable, Dict, Any, List, Tuple, Optional, Union
@@ -25,7 +25,6 @@ from ovos_plugin_manager.templates.tts import TTS
 from ovos_plugin_manager.templates.vad import VADEngine
 from ovos_plugin_manager.tts import OVOSTTSFactory
 from ovos_plugin_manager.utils.audio import AudioData
-from ovos_plugin_manager.utils.tts_cache import hash_sentence
 from ovos_plugin_manager.vad import OVOSVADFactory
 from ovos_plugin_manager.wakewords import OVOSWakeWordFactory
 from ovos_simple_listener import SimpleListener, ListenerCallbacks
@@ -37,6 +36,7 @@ from hivemind_audio_binary_protocol.incremental import (DEFAULT_COOLDOWN_SECONDS
                                                         DEFAULT_QUIET_MS, DEFAULT_SLOW_MS, DEFAULT_WAIT_SECONDS,
                                                         MAX_PENDING_SPECULATIONS, PROVEN_LANGS, IncrementalSTT, Speculation,
                                                         install_tap, remove_tap)
+from hivemind_audio_binary_protocol.tts_handler import MAX_PENDING_PREFETCH, TTSHandler  # noqa: F401
 from hivemind_audio_binary_protocol.transformers import (AudioTransformersService,
                                                          DialogTransformersService,
                                                          MetadataTransformersService,
@@ -53,6 +53,10 @@ SAMPLE_WIDTH = 2
 
 def _is_supported_audio_format(sample_rate: int, sample_width: int) -> bool:
     return sample_rate == SAMPLE_RATE and sample_width == SAMPLE_WIDTH
+
+
+#: Makes the lazily created helpers once.
+_HANDLER_LOCK = threading.Lock()
 
 
 class AudioCallbacks(ListenerCallbacks):
@@ -117,10 +121,6 @@ class AudioCallbacks(ListenerCallbacks):
 #: transport thread that delivers the next one blocks until one is taken, as
 #: it did when it ran the STT itself: a peer can not queue unbounded audio.
 STT_MAX_PENDING = 8
-
-
-#: Prefetched sentences queued or running at once; past it a reply is not synthesised ahead.
-MAX_PENDING_PREFETCH = 8
 
 
 class SerialWorker:
@@ -367,10 +367,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         self.agent_protocol.bus.on("speak:b64_audio", self.handle_speak_b64)
         self.agent_protocol.bus.on("speak:synth", self.handle_speak_synth)
 
-        # sentences synthesised ahead of their speak:synth: one at a time, one per sentence and voice
-        self._synth_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
-        self._synths: Dict[Tuple[str, str], Future] = {}
-        self._synths_lock = threading.Lock()
+        # sentences synthesised ahead of their speak:synth (see tts_handler.TTSHandler)
         if self.config.get("tts_prefetch", False):
             self.agent_protocol.bus.on("speak", self.handle_speak_prefetch)
             self.agent_protocol.bus.on("ovos.utterance.speak", self.handle_speak_prefetch)
@@ -552,6 +549,22 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         transformed, _ = self.tts_transformers.transform(tmp_path)
         return transformed
 
+    @property
+    def tts_handler(self) -> TTSHandler:
+        """The helper that synthesises sentences ahead and joins them to ``speak:synth``, made on first use."""
+        handler = self.__dict__.get("_tts_handler")
+        if handler is None:
+            with _HANDLER_LOCK:
+                handler = self.__dict__.get("_tts_handler")
+                if handler is None:
+                    handler = self.__dict__["_tts_handler"] = TTSHandler(self)
+        return handler
+
+    @property
+    def _synths(self) -> Dict[Tuple[str, str], Future]:
+        """The syntheses queued or running ahead (``TTSHandler.synths``)."""
+        return self.tts_handler.synths
+
     def get_tts(self, message: Optional[Message] = None) -> str:
         """
         Generate TTS audio for the given utterance.
@@ -562,70 +575,15 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         Returns:
             str: Path to the generated audio file.
         """
-        utterance = message.data['utterance']
-        ctxt = self.plugins.tts._get_ctxt({"message": message})
-        wav = None
-        with self._synths_lock:
-            ahead = self._synths.get(self._synth_key(utterance, ctxt))
-        # a prefetch still queued is cancelled and done here instead; one
-        # already running is the same work, so wait for it
-        if ahead is not None and not ahead.cancel():
-            try:
-                wav, _ = ahead.result()
-            except Exception as e:
-                LOG.warning(f"prefetched TTS failed ({e!r}), synthesising again")
-        if wav is None:
-            wav, _ = self.plugins.tts.synth(utterance, ctxt)
-        return self.transform_tts_audio(str(wav))
-
-    @staticmethod
-    def _synth_key(utterance: str, ctxt: Any) -> Tuple[str, str]:
-        """The sentence and voice a synthesis is for, as the TTS cache keys it."""
-        return str(ctxt.tts_id), hash_sentence(utterance)
-
-    def _synth_ahead(self, utterance: str, ctxt: Any) -> None:
-        """Queue the synthesis of ``utterance`` unless one is already queued or
-        running for the same sentence and voice. One runs at a time.
-
-        Args:
-            utterance: The sentence, after dialog transformers.
-            ctxt: The TTS plugin's context (voice, language).
-        """
-        key = self._synth_key(utterance, ctxt)
-        with self._synths_lock:
-            if key in self._synths or len(self._synths) >= MAX_PENDING_PREFETCH:
-                return  # one is queued already, or the pool is behind: speak:synth then synthesises on its own
-            future = self._synths[key] = self._synth_pool.submit(self.plugins.tts.synth, utterance, ctxt)
-
-        def forget(done: Future) -> None:
-            with self._synths_lock:
-                if self._synths.get(key) is done:
-                    del self._synths[key]
-
-        future.add_done_callback(forget)
+        return self.tts_handler.get_tts(message)
 
     def handle_speak_prefetch(self, message: Message) -> None:
-        """Queue a reply sentence's synthesis as the hub forwards it, when a
-        client it goes to may ask for the audio with ``speak:synth``.
-
-        The client's later ``speak:synth`` then joins it (``get_tts``)
-        instead of starting the TTS one network round trip later.
+        """Queue a reply sentence's synthesis as the hub forwards it (``TTSHandler.prefetch``).
 
         Args:
             message: A ``speak`` or ``ovos.utterance.speak`` from the agent.
         """
-        utterance = message.data.get("utterance")
-        clients = getattr(self.hm_protocol, "clients", None) or {}
-        peers = message.context.get("destination") or []
-        if isinstance(peers, str):
-            peers = [peers]
-        if not utterance or not any("speak:synth" in getattr(clients.get(p), "allowed_types", ())
-                                    for p in peers if isinstance(p, str)):
-            return
-        # the request the client will send: same session, so the same voice
-        synth = Message("speak:synth", {"utterance": utterance}, message.context)
-        utterance, _ = self.transform_dialogs(utterance, get_message_lang(synth))
-        self._synth_ahead(utterance, self.plugins.tts._get_ctxt({"message": synth}))
+        self.tts_handler.prefetch(message)
 
     def get_b64_tts(self, message: Optional[Message] = None) -> str:
         """

@@ -23,7 +23,8 @@ and the reference satellite
 ## Layout / build / test
 
 - Package module: `hivemind_audio_binary_protocol/` (`protocol.py` is the entry-point
-  target, `transformers.py` holds the audio transformer glue). Tests live in `tests/`
+  target, `tts_handler.py` holds the TTS prefetch behind `AudioBinaryProtocol.tts_handler`,
+  `transformers.py` holds the audio transformer glue). Tests live in `tests/`
   (`tests/test_audio_format.py` unit tests, `tests/e2e/` runs an in-process HiveMind
   topology via `hivescope`) — do not create a second test directory.
 - Set up a throwaway environment inside your clone; never touch a shared venv:
