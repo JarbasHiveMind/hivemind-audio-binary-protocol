@@ -96,7 +96,6 @@ def test_protocol_delegates_to_its_handler(cache_dir: str) -> None:  # noqa: F81
     proto = make_protocol(tts, Client(), prefetch=False)
     assert isinstance(proto.tts_handler, TTSHandler)
     assert proto.tts_handler is proto.tts_handler
-    assert proto._synths is proto.tts_handler.synths
     proto.handle_speak_prefetch(speak())
     wait_for(lambda: tts.calls)
     proto.get_tts(synth())

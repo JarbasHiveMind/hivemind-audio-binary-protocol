@@ -4,7 +4,6 @@ import shutil
 import tempfile
 import threading
 import time
-from concurrent.futures import Future
 from dataclasses import dataclass, field
 from queue import Queue
 from typing import Dict, Any, List, Tuple, Optional, Union
@@ -426,11 +425,6 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                 if handler is None:
                     handler = self.__dict__["_tts_handler"] = TTSHandler(self)
         return handler
-
-    @property
-    def _synths(self) -> Dict[Tuple[str, str], Future]:
-        """The syntheses queued or running ahead (``TTSHandler.synths``)."""
-        return self.tts_handler.synths
 
     def get_tts(self, message: Optional[Message] = None) -> str:
         """
