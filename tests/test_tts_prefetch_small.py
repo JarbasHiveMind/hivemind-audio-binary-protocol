@@ -171,7 +171,7 @@ def test_the_prefetches_waiting_behind_a_slow_synthesis_are_bounded(cache_dir: s
         proto.agent_protocol.bus.emit(speak(sentence))
     wait_for(lambda: len(tts.calls) == 1)
     time.sleep(0.2)
-    assert len(proto._synths) == limit, "the queue of prefetches is not bounded"
+    assert len(proto.tts_handler.synths) == limit, "the queue of prefetches is not bounded"
 
     skipped = sentences[-1]  # no prefetch for it: speak:synth still synthesises it on its own
     tts.gate.set()
