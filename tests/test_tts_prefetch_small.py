@@ -17,6 +17,7 @@ from ovos_bus_client.session import Session
 from ovos_plugin_manager.templates.tts import TTS, TTSContext
 from ovos_utils.fakebus import FakeBus
 
+from hivemind_audio_binary_protocol import protocol
 from hivemind_audio_binary_protocol.protocol import AudioBinaryProtocol, PluginOptions
 
 PEER = "Thalovant Mini AB12::mini-session"
@@ -157,6 +158,25 @@ def test_a_request_never_waits_behind_another_sentences_prefetch(cache_dir: str)
     assert len(client.sent) == 1
     wait_for(lambda: not proto._synths)
     assert tts.calls == [SENTENCE, OTHER]  # the cancelled prefetch never ran
+
+
+def test_the_prefetches_waiting_behind_a_slow_synthesis_are_bounded(cache_dir: str) -> None:
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()  # the synthesis in the one worker is slow
+    client = Client()
+    proto = make_protocol(tts, client)
+    limit = protocol.MAX_PENDING_PREFETCH
+    sentences = [f"{SENTENCE} {i}" for i in range(limit + 4)]
+    for sentence in sentences:
+        proto.agent_protocol.bus.emit(speak(sentence))
+    wait_for(lambda: len(tts.calls) == 1)
+    time.sleep(0.2)
+    assert len(proto._synths) == limit, "the queue of prefetches is not bounded"
+
+    skipped = sentences[-1]  # no prefetch for it: speak:synth still synthesises it on its own
+    tts.gate.set()
+    proto.handle_speak_synth(synth(skipped))
+    assert len(client.sent) == 1 and skipped in tts.calls
 
 
 def test_no_prefetch_for_a_client_not_allowed_speak_synth(cache_dir: str) -> None:

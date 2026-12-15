@@ -16,6 +16,7 @@ from hivemind_bus_client.message import HiveMessageType, HiveMindBinaryPayloadTy
 from hivemind_bus_client.noise import NoiseTransport
 from hivemind_bus_client.serialization import get_bitstring
 from hivemind_core.protocol import HiveMindClientConnection
+from hivemind_plugin_manager.policy import Verdict
 from ovos_bus_client.message import Message
 
 from hivemind_audio_binary_protocol import incremental
@@ -72,6 +73,11 @@ class Board:
         self.tx = NoiseTransport(IdentityHandshake())
         self.peer = self.conn.peer
 
+    def join(self, proto: AudioBinaryProtocol) -> "Board":
+        """Make this connection one of ``proto``'s hub."""
+        self.conn.hm_protocol = proto.hm_protocol
+        return self
+
     @staticmethod
     def frame(pcm: bytes, lang: str = "fr-FR", bin_type=HiveMindBinaryPayloadType.STT_AUDIO_TRANSCRIBE,
               metadata: dict = None) -> bytes:
@@ -86,6 +92,7 @@ class Board:
     def upload(self, proto: AudioBinaryProtocol, pcm: bytes, upto: int = None, **kw):
         """Send ``pcm`` (up to ``upto`` wire pieces) through the hub's decode; hand a finished message to the
         protocol as hivemind-core does. Returns the message when the upload completed."""
+        self.join(proto)
         pieces = self.wire(self.frame(pcm, **kw))
         for raw in pieces[:upto]:
             message = self.conn.decode(raw)
@@ -131,6 +138,13 @@ class StubSTT:
 
 
 @pytest.fixture(autouse=True)
+def no_environment_overrides(monkeypatch):
+    """The defaults are tested as defaults, whatever the machine running the tests exports."""
+    monkeypatch.delenv("HIVEMIND_AUDIO_STT_INCREMENTAL", raising=False)
+    monkeypatch.delenv("HIVEMIND_AUDIO_STT_INCREMENTAL_LANGS", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def small_noise_chunks(monkeypatch):
     """The Mini's uploads travel in 3200-byte Noise chunks (thalovant 1.2.12a1+thalovant.1)."""
     monkeypatch.setattr(noise, "CHUNK_SIZE", CHUNK_BYTES)
@@ -146,6 +160,7 @@ def make_proto(stt: StubSTT, config: dict = None, tts=None) -> AudioBinaryProtoc
                 "tts_prefetch": False, "stt_incremental_langs": "*", **(config or {})},
     )
     proto.hm_protocol = MagicMock()
+    proto.hm_protocol.policy_chain.review_binary.side_effect = lambda payload, client: Verdict.allow()
     return proto
 
 
@@ -259,9 +274,10 @@ def test_speech_again_after_the_pause_discards_the_speculation_and_the_end_gets_
 
     (reply,) = board.replies()
     assert len(stt.calls) == 2, "one speculation at the pause and one at the end were expected"
-    assert stt.calls[0] < int((0.25 + 0.8 + 0.3) * 2 * RATE)
-    assert stt.calls[1] >= SPEECH_AGAIN_ENDS, "the answer does not hold the words said after the pause"
-    assert reply.data["transcriptions"][0][0] == f"heard {stt.calls[1]}"
+    shorter, longer = sorted(stt.calls)  # the two run on two threads: their order of arrival is not theirs
+    assert shorter < int((0.25 + 0.8 + 0.3) * 2 * RATE)
+    assert longer >= SPEECH_AGAIN_ENDS, "the answer does not hold the words said after the pause"
+    assert reply.data["transcriptions"][0][0] == f"heard {longer}"
     assert proto._incremental.stats["hits"] == 1
 
 
@@ -372,18 +388,61 @@ def test_a_new_upload_after_a_dropped_one_starts_clean(proto, stt):
     assert proto._incremental.stats["hits"] == 1
 
 
-def test_an_upload_the_policy_refused_does_not_leak_into_the_next_one(proto, stt):
+def test_an_upload_the_hub_refuses_is_never_sent_to_the_recogniser(proto, stt):
     board = Board()
     pcm = question()
+    proto.hm_protocol.policy_chain.review_binary.side_effect = lambda payload, client: Verdict.deny("blocked", "no")
+    board.upload(proto, pcm, upto=15)  # the audio has gone quiet; the hub would refuse the whole message
+    time.sleep(0.2)
+    assert stt.calls == [], "the recogniser heard audio the hub refuses"
+    assert proto.hm_protocol.policy_chain.review_binary.call_count == 1
+    assert proto._incremental.stats["refused"] == 1 and proto._incremental.stats["speculations"] == 0
+
+
+def test_the_hub_is_asked_once_and_about_the_audio_that_is_about_to_be_transcribed(proto, stt):
+    board = Board()
+    pcm = question()
+    board.upload(proto, pcm)
+    settle(proto)
+    review = proto.hm_protocol.policy_chain.review_binary
+    assert review.call_count == 1
+    audio, client = review.call_args[0]
+    assert client is board.conn and audio == pcm[:len(audio)] and len(audio) == stt.calls[0]
+
+
+def test_a_hub_without_an_admission_chain_is_not_followed(proto, stt):
+    del proto.hm_protocol.policy_chain
+    board = Board()
+    pcm = question()
+    board.upload(proto, pcm)
+    settle(proto)
+    assert stt.calls == [len(pcm)] and proto._incremental.stats["refused"] == 1
+
+
+def test_an_upload_the_policy_refused_does_not_leak_into_the_next_one(proto, stt):
+    board = Board().join(proto)
+    pcm = question()
     pieces = board.wire(board.frame(pcm))
+    proto.hm_protocol.policy_chain.review_binary.side_effect = lambda payload, client: Verdict.deny("blocked", "no")
     for raw in pieces:
         board.conn.decode(raw)  # complete, but handle_stt_* is never called (denied)
     assert board.peer in proto._incremental._streams
+    proto.hm_protocol.policy_chain.review_binary.side_effect = lambda payload, client: Verdict.allow()
     board.upload(proto, question(0.8))
     settle(proto)
     (reply,) = board.replies()
-    assert len(stt.calls) == 2  # the refused upload's speculation, and the new one's
+    assert len(stt.calls) == 1, "only the new upload was transcribed"
     assert reply.data["transcriptions"][0][0] == f"heard {stt.calls[-1]}"
+
+
+def test_a_connection_of_another_hub_is_not_followed(proto, stt):
+    other = make_proto(StubSTT(), {"stt_incremental": False})
+    board = Board()
+    pcm = question()
+    board.upload(other, pcm)  # the tap is process wide: it sees this connection too
+    other._stt_worker().join()
+    assert proto._incremental.stats["streams"] == 0 and proto._incremental.stats["speculations"] == 0
+    assert stt.calls == []
 
 
 # -- not followed -------------------------------------------------------------------------------------------------
@@ -400,6 +459,7 @@ def test_other_binary_messages_and_other_formats_are_not_followed(proto, stt):
 def test_a_question_whose_language_differs_from_the_header_is_transcribed_whole(proto, stt):
     board = Board()
     pcm = question()
+    board.join(proto)
     out = board.wire(board.frame(pcm, lang="fr-FR"))
     for raw in out[:-1]:
         board.conn.decode(raw)
@@ -609,6 +669,7 @@ def test_a_speculation_that_hears_nothing_is_replaced_by_the_whole_transcription
         settle(proto)
         assert board.replies()[0].data["transcriptions"][0][0] == f"heard {len(pcm)}"
         assert proto._incremental.stats["empty"] == 1
+        assert proto._incremental.stats["hits"] == 0, "a speculation that was not used counted as a hit"
     finally:
         proto.stop_incremental()
 
@@ -625,6 +686,12 @@ def test_the_end_of_an_upload_stops_waiting_for_a_slow_speculation_and_transcrib
         assert time.monotonic() - started < 1.0, "the answer waited for the slow speculation"
         assert board.replies()[0].data["transcriptions"][0][0] == f"heard {len(pcm)}"
         assert proto._incremental.stats["failed"] == 1
+
+        # the speculation is still running, and the next upload is not sent to the slow recogniser
+        board.upload(proto, pcm)
+        settle(proto)
+        assert len(stt.calls) == 3 and stt.calls[-1] == len(pcm)
+        assert proto._incremental.stats["backed_off"] >= 1
     finally:
         proto.stop_incremental()
 
@@ -718,5 +785,55 @@ def test_by_default_a_question_shorter_than_a_second_is_transcribed_whole(stt):
         settle(proto)
         assert stt.calls == [len(short)] and proto._incremental.stats["speculations"] == 0
         assert incremental.DEFAULT_MIN_AUDIO_MS == 1000
+    finally:
+        proto.stop_incremental()
+
+
+def test_after_an_empty_speculation_the_upload_is_transcribed_whole_only_once(stt):
+    stt.empty_calls = {1}
+    stt.fail_calls = {2}  # the whole transcription fails
+    proto = make_proto(stt)
+    try:
+        board = Board()
+        board.upload(proto, question())
+        settle(proto)
+        assert len(stt.calls) == 2, "the failing whole transcription was tried a second time"
+        (reply,) = board.replies()
+        assert reply.data.get("error") == "stt_failed" and not reply.data["transcriptions"]
+    finally:
+        proto.stop_incremental()
+
+
+def test_a_question_that_was_queued_is_not_injected_after_its_client_disconnected(stt):
+    stt.gate.clear()
+    proto = make_proto(stt)
+    try:
+        board = Board()
+        board.upload(proto, question(), bin_type=HiveMindBinaryPayloadType.STT_AUDIO_HANDLE)
+        board.conn.disconnected = True  # hivemind-core sets this before it calls the disconnect callback
+        stt.gate.set()
+        settle(proto)
+        proto.hm_protocol.handle_inject_agent_msg.assert_not_called()
+        assert not board.sent, "a closed connection got an answer"
+    finally:
+        stt.gate.set()
+        proto.stop_incremental()
+
+
+def test_an_upload_too_long_to_follow_is_dropped_once_and_not_copied_again(stt, monkeypatch):
+    monkeypatch.setattr(incremental, "MAX_STREAM_BYTES", 40_000)  # 1.25 s
+    proto = make_proto(stt)
+    try:
+        board = Board()
+        pcm = question(3.0)
+        board.upload(proto, pcm, upto=20)
+        engine = proto._incremental
+        stream = engine._streams[board.peer]
+        assert stream.ignored and len(stream.audio) == 0, "the audio of a stream that is too long is kept"
+        assert engine.stats["streams"] == 1, "every later chunk of the upload started a new stream"
+        board2 = Board()  # the first connection still holds a half upload
+        board2.upload(proto, pcm)
+        settle(proto)
+        assert stt.calls == [len(pcm)] and engine.stats["streams"] == 2
     finally:
         proto.stop_incremental()

@@ -96,14 +96,15 @@ def test_a_client_gets_its_transcriptions_in_the_order_it_sent_them():
     stt.gate.clear()
     proto, board = make_protocol(stt), make_client()
 
-    for _ in range(3):
-        proto.handle_stt_transcribe_request(PCM, 16000, 2, "en-us", board)
+    langs = ["en-us", "fr-fr", "de-de"]  # each request has an identity of its own: the language it asked in
+    for lang in langs:
+        proto.handle_stt_transcribe_request(PCM, 16000, 2, lang, board)
     stt.gate.set()
     proto._stt_worker().join()
 
-    texts = [r.data["transcriptions"][0][0]
-             for r in bus_replies(board, "recognizer_loop:transcribe.response")]
-    assert texts == ["words 1", "words 2", "words 3"]
+    replies = bus_replies(board, "recognizer_loop:transcribe.response")
+    assert [r.data["lang"] for r in replies] == langs, "answers left in another order than the requests came"
+    assert [r.data["transcriptions"][0][0] for r in replies] == ["words 1", "words 2", "words 3"]
 
 
 def test_a_failed_transcription_is_answered_and_does_not_raise():

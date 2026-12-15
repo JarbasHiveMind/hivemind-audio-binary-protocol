@@ -135,7 +135,7 @@ A hit answers the satellite with the same message, in the same order, as the one
 long pause inside it can start up to `stt_incremental_max_speculations` speculations; the ones not used are paid
 for and thrown away. Audio transformers in the config switch the feature off (they may change the audio or pick
 the language from all of it). `IncrementalSTT.stats` counts how uploads ended (`hits`, `speech_again`,
-`not_followed`, `failed`, `empty`, `language_off`, `backed_off`); nothing said is logged, and the counters are
+`not_followed`, `failed`, `empty`, `language_off`, `backed_off`, `refused`); nothing said is logged, and the counters are
 written to the log every 50 uploads.
 
 Which questions are followed and when the feature steps aside:
@@ -149,8 +149,14 @@ Which questions are followed and when the feature steps aside:
   transcribed whole and the speculation's answer is ignored (`failed`).
 - A speculation that fails or takes longer than `stt_incremental_slow_ms` switches speculations off for
   `stt_incremental_cooldown_s` (`backed_off` counts the uploads that were not followed in that time), and
-  `stt_incremental_max_pending` bounds the speculations in flight across the hub. Whatever the recogniser does, an
-  upload costs its one-shot request at worst.
+  `stt_incremental_max_pending` bounds the speculations in flight across the hub.
+- Requests per upload: at most `stt_incremental_max_speculations` speculative requests plus one whole-upload request
+  when no speculation can be used, which is three with the defaults. `stt_incremental_max_pending` and the
+  cool-down count speculative requests only; the whole-upload fallback is always made.
+- Before its first speculation an upload is put to the hub's binary admission (`policy_chain.review_binary` on the
+  audio so far); a refusal ends the following of that upload (`refused`), so the recogniser never hears audio the hub
+  would refuse. A hub without that chain follows nothing. Only connections of the hub this protocol serves are
+  followed, although the tap sees every connection in the process. An upload longer than five minutes is not followed.
 
 ## STT handle request (one-shot + bus injection)
 

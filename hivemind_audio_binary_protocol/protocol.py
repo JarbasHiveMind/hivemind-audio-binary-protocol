@@ -119,6 +119,10 @@ class AudioCallbacks(ListenerCallbacks):
 STT_MAX_PENDING = 8
 
 
+#: Prefetched sentences queued or running at once; past it a reply is not synthesised ahead.
+MAX_PENDING_PREFETCH = 8
+
+
 class SerialWorker:
     """Runs jobs one at a time, in the order they were given, on a daemon
     thread of its own.
@@ -399,9 +403,23 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             max_pending=int(cfg.get("stt_incremental_max_pending", MAX_PENDING_SPECULATIONS)),
             wait_seconds=float(cfg.get("stt_incremental_wait_ms", DEFAULT_WAIT_SECONDS * 1000)) / 1000.0,
             slow_ms=int(cfg.get("stt_incremental_slow_ms", DEFAULT_SLOW_MS)),
-            cooldown_seconds=float(cfg.get("stt_incremental_cooldown_s", DEFAULT_COOLDOWN_SECONDS)))
+            cooldown_seconds=float(cfg.get("stt_incremental_cooldown_s", DEFAULT_COOLDOWN_SECONDS)),
+            owns=self._owns_connection, admit=self._admit_binary)
         install_tap(self._incremental)
         LOG.info("stt_incremental is on: a question is transcribed when its audio goes quiet, before its upload ends")
+
+    def _owns_connection(self, client: Optional[HiveMindClientConnection]) -> bool:
+        """True when ``client`` is a connection of the hub this protocol serves (the tap sees every hub in the process)."""
+        hub = getattr(self, "hm_protocol", None)
+        return hub is not None and getattr(client, "hm_protocol", None) is hub
+
+    def _admit_binary(self, client: HiveMindClientConnection, audio: bytes) -> bool:
+        """Whether the hub's binary admission (``policy_chain.review_binary``, which hivemind-core runs on a finished
+        message in ``handle_binary_message``) lets ``audio`` from ``client`` in. A hub without the chain admits nothing."""
+        chain = getattr(getattr(self, "hm_protocol", None), "policy_chain", None)
+        if chain is None:
+            return False
+        return not chain.review_binary(audio, client).denied
 
     @staticmethod
     def _incremental_langs(cfg: Dict[str, Any]) -> List[str]:
@@ -575,8 +593,8 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         """
         key = self._synth_key(utterance, ctxt)
         with self._synths_lock:
-            if key in self._synths:
-                return
+            if key in self._synths or len(self._synths) >= MAX_PENDING_PREFETCH:
+                return  # one is queued already, or the pool is behind: speak:synth then synthesises on its own
             future = self._synths[key] = self._synth_pool.submit(self.plugins.tts.synth, utterance, ctxt)
 
         def forget(done: Future) -> None:
@@ -852,19 +870,21 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         """
         if spec is not None:
             incremental = self._incremental
+            out = None
             try:
                 out = incremental.result(spec)
-                if not any((text or "").strip() for text, _ in (out[0] or [])):
-                    # parakeet sometimes returns nothing for a prefix that ends right after the speech
-                    incremental.stats["empty"] += 1
-                    LOG.warning("stt_incremental: the speculation heard nothing, transcribing whole")
-                    return self._decode_audio(bin_data, sample_rate, sample_width, lang)
-                LOG.info(f"stt_incremental: used the transcription started "
-                         f"{incremental.head_start(spec, len(bin_data) - len(spec.audio))} ms before the upload ended")
-                return out
             except Exception as e:  # it failed or never came: do what the one-shot path does
                 incremental.missed()
                 LOG.warning(f"stt_incremental: the speculation failed ({type(e).__name__}), transcribing whole")
+            if out is not None:
+                if any((text or "").strip() for text, _ in (out[0] or [])):
+                    incremental.hit()
+                    LOG.info(f"stt_incremental: used the transcription started "
+                             f"{incremental.head_start(spec, len(bin_data) - len(spec.audio))} ms before the upload ended")
+                    return out
+                # parakeet sometimes returns nothing for a prefix that ends right after the speech
+                incremental.stats["empty"] += 1
+                LOG.warning("stt_incremental: the speculation heard nothing, transcribing whole")
         return self._decode_audio(bin_data, sample_rate, sample_width, lang)
 
     def handle_stt_handle_request(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
@@ -910,6 +930,9 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             m = Message("recognizer_loop:utterance",
                         {"utterances": utts, "lang": lang},
                         context=context)
+            if getattr(client, "disconnected", False) is True:
+                LOG.info(f"dropping the STT utterance of a client that disconnected: {client.peer}")
+                return
             self.hm_protocol.handle_inject_agent_msg(m, client)
         else:
             LOG.info(f"STT transcription error for client: {client.peer}")

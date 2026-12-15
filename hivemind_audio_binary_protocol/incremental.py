@@ -252,7 +252,9 @@ class _Stream:
     specs: List[Speculation] = field(default_factory=list)
     armed: bool = True  # a new speculation may start (sound came back since the last one)
     complete: bool = False  # the upload's last chunk is in
-    ignored: bool = False  # the upload is not followed (its language is not on the list); only its end is watched
+    ignored: bool = False  # the upload is not followed (language off the list, refused, too long); only its end is watched
+    client: Any = None  # the connection the upload comes from
+    admitted: Optional[bool] = None  # the hub's binary admission of the audio so far, asked once, before the first speculation
     touched: float = field(default_factory=time.monotonic)
 
 
@@ -276,7 +278,9 @@ class IncrementalSTT:
                  max_pending: int = MAX_PENDING_SPECULATIONS,
                  wait_seconds: float = DEFAULT_WAIT_SECONDS,
                  slow_ms: int = DEFAULT_SLOW_MS,
-                 cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS) -> None:
+                 cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+                 owns: Optional[Callable[[Any], bool]] = None,
+                 admit: Optional[Callable[[Any, bytes], bool]] = None) -> None:
         """
         Args:
             transcribe: ``(audio, sample_rate, sample_width, lang)`` to whatever the final transcription returns.
@@ -293,6 +297,11 @@ class IncrementalSTT:
             wait_seconds: Longest an upload's end waits for its speculation before it is transcribed whole.
             slow_ms: A speculation slower than this, or one that failed, switches speculations off.
             cooldown_seconds: How long they stay off.
+            owns: ``owns(client)`` says whether a connection belongs to the hub this engine works for; the tap sees
+                every connection in the process, so a connection of another hub is not followed. ``None`` follows all.
+            admit: ``admit(client, audio)`` says whether the hub's binary admission would let that audio in; asked
+                once per upload, before its first speculation, so the recogniser never hears audio the hub refuses.
+                ``None`` admits all.
         """
         self._transcribe = transcribe
         self.quiet_ms = quiet_ms
@@ -307,6 +316,8 @@ class IncrementalSTT:
         self.slow_ms = slow_ms
         self.cooldown_seconds = cooldown_seconds
         self._off_until = 0.0
+        self.owns = owns
+        self.admit = admit
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="stt-spec")
         self._lock = threading.Lock()
         self._streams: Dict[str, _Stream] = {}
@@ -314,16 +325,17 @@ class IncrementalSTT:
         #: Counts for the operator: how uploads ended (never anything said).
         self.stats: Dict[str, int] = {"streams": 0, "speculations": 0, "hits": 0, "speech_again": 0,
                                       "not_followed": 0, "failed": 0, "head_start_ms_total": 0,
-                                      "language_off": 0, "backed_off": 0, "empty": 0}
+                                      "language_off": 0, "backed_off": 0, "empty": 0, "refused": 0}
 
     # -- the transport thread -------------------------------------------------------------------------------
 
-    def on_partial(self, peer: str, frame: bytes) -> None:
+    def on_partial(self, peer: str, frame: bytes, client: Any = None) -> None:
         """Take what has arrived of a multi-chunk message from ``peer``.
 
         Args:
             peer: The connection.
             frame: The reassembly buffer so far (the whole frame from its first byte).
+            client: The connection object (for ``owns`` and ``admit``).
         """
         stream = self._streams.get(peer)
         if stream is not None and (stream.complete or len(frame) < stream.seen):
@@ -334,6 +346,8 @@ class IncrementalSTT:
                 self._forget_stale()
                 if len(self._streams) >= MAX_STREAMS:
                     return
+            if self.owns is not None and not self.owns(client):
+                return  # another hub's connection
             try:
                 header = parse_stream_header(bytes(frame[:512]))
             except ValueError:
@@ -343,7 +357,8 @@ class IncrementalSTT:
             md = header.metadata
             if md.get("sample_rate", SAMPLE_RATE) != SAMPLE_RATE or md.get("sample_width", SAMPLE_WIDTH) != SAMPLE_WIDTH:
                 return
-            stream = _Stream(header, QuietTracker(self.quiet_ratio, self.speech_ratio), seen=header.audio_offset)
+            stream = _Stream(header, QuietTracker(self.quiet_ratio, self.speech_ratio), seen=header.audio_offset,
+                             client=client)
             if self.langs and _primary_lang(md.get("lang")) not in self.langs:
                 stream.ignored = True
                 self.stats["language_off"] += 1
@@ -355,14 +370,17 @@ class IncrementalSTT:
             stream.seen = len(frame)
             stream.touched = time.monotonic()
             return
+        if len(stream.audio) + len(frame) - stream.seen > MAX_STREAM_BYTES:
+            # too long to follow: keep the entry, so the next chunks of this upload do not start a new stream and copy
+            stream.ignored = True
+            stream.audio = bytearray()
+            stream.seen = len(frame)
+            return
         new = bytes(frame[stream.seen:])
         if not new:
             return
         stream.seen += len(new)
         stream.touched = time.monotonic()
-        if len(stream.audio) + len(new) > MAX_STREAM_BYTES:
-            self._streams.pop(peer, None)
-            return
         stream.audio += new
         stream.tracker.feed(new)
         self._maybe_speculate(stream)
@@ -384,8 +402,18 @@ class IncrementalSTT:
         if time.monotonic() < self._off_until:
             self.stats["backed_off"] += 1
             return
-        stream.armed = False
         audio = bytes(stream.audio[:len(stream.audio) - len(stream.audio) % SAMPLE_WIDTH])  # whole samples only
+        if self.admit is not None and stream.admitted is None:
+            try:
+                stream.admitted = bool(stream.client is not None and self.admit(stream.client, audio))
+            except Exception as e:  # no admission decision: do not send the audio anywhere
+                LOG.warning(f"stt_incremental: the admission check failed ({type(e).__name__}); not following")
+                stream.admitted = False
+        if stream.admitted is False:
+            stream.ignored = True
+            self.stats["refused"] += 1
+            return
+        stream.armed = False
         md = stream.header.metadata
         with self._lock:
             self._pending += 1
@@ -464,13 +492,17 @@ class IncrementalSTT:
             timeout: Seconds to wait; ``wait_seconds`` when ``None``. After a timeout the upload is transcribed
                 whole and the speculation's result is ignored.
         """
-        out = spec.future.result(timeout=self.wait_seconds if timeout is None else timeout)
+        return spec.future.result(timeout=self.wait_seconds if timeout is None else timeout)
+
+    def hit(self) -> None:
+        """The protocol answered with a speculation's transcription."""
         self.stats["hits"] += 1
-        return out
 
     def missed(self) -> None:
-        """A speculation could not be used (it failed or timed out)."""
+        """A speculation could not be used (it failed or timed out): speculations stop for the cool-down."""
         self.stats["failed"] += 1
+        with self._lock:
+            self._off_until = max(self._off_until, time.monotonic() + self.cooldown_seconds)
 
     def head_start(self, spec: Speculation, tail_bytes: int) -> int:
         """Milliseconds of audio that had not arrived when the speculation started."""
@@ -526,7 +558,7 @@ def _tapped_decode(self: HiveMindClientConnection, payload: Any) -> Any:
         frame = getattr(transport, "_reasm", None)
         if frame is not None and not getattr(transport, "_reasm_is_json", False):
             for engine in engines:
-                engine.on_partial(self.peer, frame)
+                engine.on_partial(self.peer, frame, self)
     except Exception as e:  # never fail a connection for an optimisation
         LOG.warning(f"stt_incremental: following {getattr(self, 'peer', '?')} failed ({type(e).__name__}); "
                     f"it is transcribed whole")
