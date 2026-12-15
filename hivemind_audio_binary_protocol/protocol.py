@@ -32,6 +32,11 @@ from ovos_simple_listener import SimpleListener, ListenerCallbacks
 from ovos_utils.fakebus import FakeBus
 from ovos_utils.log import LOG
 
+from hivemind_audio_binary_protocol.incremental import (DEFAULT_COOLDOWN_SECONDS, DEFAULT_MAX_SPECULATIONS,
+                                                        DEFAULT_MAX_TAIL_MS, DEFAULT_MIN_AUDIO_MS,
+                                                        DEFAULT_QUIET_MS, DEFAULT_SLOW_MS, DEFAULT_WAIT_SECONDS,
+                                                        MAX_PENDING_SPECULATIONS, PROVEN_LANGS, IncrementalSTT, Speculation,
+                                                        install_tap, remove_tap)
 from hivemind_audio_binary_protocol.transformers import (AudioTransformersService,
                                                          DialogTransformersService,
                                                          MetadataTransformersService,
@@ -331,9 +336,14 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             self.tts_transformers = TTSTransformersService(
                 self.agent_protocol.bus, self.plugins.tts_transformers)
 
+        self._incremental: Optional[IncrementalSTT] = None
+        if self.config.get("stt_incremental", os.environ.get("HIVEMIND_AUDIO_STT_INCREMENTAL", "").lower() in
+                           ("1", "true", "yes", "on")):
+            self._start_incremental()
+
         # ensure client audio listener is closed when client disconnects
         if not self.callbacks:
-            self.callbacks = ClientCallbacks(on_disconnect=AudioBinaryProtocol.stop_listener)
+            self.callbacks = ClientCallbacks(on_disconnect=self._on_client_disconnect)
         else:
             original = self.callbacks.on_disconnect
 
@@ -343,7 +353,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                 except:
                     raise
                 finally:
-                    AudioBinaryProtocol.stop_listener(c)
+                    self._on_client_disconnect(c)
 
             self.callbacks.on_disconnect = wrapper
 
@@ -360,6 +370,65 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         if self.config.get("tts_prefetch", False):
             self.agent_protocol.bus.on("speak", self.handle_speak_prefetch)
             self.agent_protocol.bus.on("ovos.utterance.speak", self.handle_speak_prefetch)
+
+    def _on_client_disconnect(self, client: HiveMindClientConnection) -> None:
+        """Close what a disconnected client had open: its listener, and the question it was still uploading."""
+        AudioBinaryProtocol.stop_listener(client)
+        incremental = getattr(self, "_incremental", None)
+        if incremental is not None:
+            incremental.drop(client.peer)
+
+    def _start_incremental(self) -> None:
+        """Switch on ``stt_incremental``: transcribe a question's audio while its upload is still arriving.
+
+        Not started when audio transformers are configured: they may change the audio or pick the language from
+        all of it, which a transcription of the audio so far could not honour.
+        """
+        if self.audio_transformers is not None and self.audio_transformers.plugins:
+            LOG.warning("stt_incremental is on but audio_transformers are configured: "
+                        "questions are transcribed whole")
+            return
+        cfg = self.config
+        self._incremental = IncrementalSTT(
+            self._decode_audio,
+            quiet_ms=int(cfg.get("stt_incremental_quiet_ms", DEFAULT_QUIET_MS)),
+            max_speculations=int(cfg.get("stt_incremental_max_speculations", DEFAULT_MAX_SPECULATIONS)),
+            max_tail_ms=int(cfg.get("stt_incremental_max_tail_ms", DEFAULT_MAX_TAIL_MS)),
+            min_audio_ms=int(cfg.get("stt_incremental_min_audio_ms", DEFAULT_MIN_AUDIO_MS)),
+            langs=self._incremental_langs(cfg),
+            max_pending=int(cfg.get("stt_incremental_max_pending", MAX_PENDING_SPECULATIONS)),
+            wait_seconds=float(cfg.get("stt_incremental_wait_ms", DEFAULT_WAIT_SECONDS * 1000)) / 1000.0,
+            slow_ms=int(cfg.get("stt_incremental_slow_ms", DEFAULT_SLOW_MS)),
+            cooldown_seconds=float(cfg.get("stt_incremental_cooldown_s", DEFAULT_COOLDOWN_SECONDS)))
+        install_tap(self._incremental)
+        LOG.info("stt_incremental is on: a question is transcribed when its audio goes quiet, before its upload ends")
+
+    @staticmethod
+    def _incremental_langs(cfg: Dict[str, Any]) -> List[str]:
+        """The languages ``stt_incremental`` follows.
+
+        Args:
+            cfg: The plugin's config block.
+
+        Returns:
+            ``stt_incremental_langs`` (a list or comma separated string, or env
+            ``HIVEMIND_AUDIO_STT_INCREMENTAL_LANGS``); ``PROVEN_LANGS`` when none is given; an empty list, which
+            follows every language, for ``*``.
+        """
+        langs = cfg.get("stt_incremental_langs") or os.environ.get("HIVEMIND_AUDIO_STT_INCREMENTAL_LANGS", "")
+        if isinstance(langs, str):
+            langs = langs.split(",")
+        langs = [str(x).strip() for x in langs if str(x).strip()]
+        if "*" in langs:
+            return []
+        return langs or list(PROVEN_LANGS)
+
+    def stop_incremental(self) -> None:
+        """Stop following uploads (used by tests and when the protocol is torn down)."""
+        engine, self._incremental = self._incremental, None
+        if engine is not None:
+            remove_tap(engine)
+            engine.shutdown()
 
     def add_listener(self, client: HiveMindClientConnection) -> None:
         """
@@ -713,19 +782,90 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                         {"transcriptions": [], "lang": lang, "error": "stt_failed"})
             client.send(HiveMessage(HiveMessageType.BUS, payload=m))
 
-        self._run_stt(lambda: self._transcribe_and_reply(bin_data, sample_rate, sample_width, lang, client),
+        spec = self._take_speculation(bin_data, lang, client)
+        self._run_stt(lambda: self._transcribe_and_reply(bin_data, sample_rate, sample_width, lang, client, spec),
                       failed, client)
 
     def _transcribe_and_reply(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
-                              client: HiveMindClientConnection) -> None:
+                              client: HiveMindClientConnection,
+                              spec: Optional[Speculation] = None) -> None:
         """The STT thread's half of ``handle_stt_transcribe_request``."""
+        tx, lang, _ = self._transcription_of(bin_data, sample_rate, sample_width, lang, spec)
+        m = Message("recognizer_loop:transcribe.response", {"transcriptions": tx, "lang": lang})
+        client.send(HiveMessage(HiveMessageType.BUS, payload=m))
+
+    def _decode_audio(self, bin_data: bytes, sample_rate: int, sample_width: int,
+                      lang: Optional[str]) -> Tuple[List[Tuple[str, float]], Optional[str], Dict]:
+        """Transcribe ``bin_data``: the audio transformers, then the STT plugin.
+
+        Args:
+            bin_data: Raw PCM.
+            sample_rate: Its sample rate.
+            sample_width: Its sample width.
+            lang: The language asked for, or ``None`` to take the audio transformers' pick.
+
+        Returns:
+            The transcriptions, the language they are in, and the audio transformers' context.
+        """
         audio = AudioData(bin_data, sample_rate, sample_width)
         audio, context = self.transform_audio(audio)
         if context.get("stt_lang") and not lang:
             lang = context["stt_lang"]
-        tx = self.plugins.stt.transcribe(audio, lang)
-        m = Message("recognizer_loop:transcribe.response", {"transcriptions": tx, "lang": lang})
-        client.send(HiveMessage(HiveMessageType.BUS, payload=m))
+        return self.plugins.stt.transcribe(audio, lang), lang, context
+
+    def _take_speculation(self, bin_data: bytes, lang: Optional[str],
+                          client: HiveMindClientConnection) -> Optional[Speculation]:
+        """The transcription already started on this upload's audio, if only quiet followed it.
+
+        Called on the transport thread when the upload is in; it compares bytes and does no recognition.
+
+        Args:
+            bin_data: The whole upload.
+            lang: The request's language.
+            client: The uploading connection.
+
+        Returns:
+            The speculation to wait for, or ``None``: transcribe the upload whole.
+        """
+        incremental = getattr(self, "_incremental", None)
+        if incremental is None:
+            return None
+        try:
+            return incremental.take(client.peer, bin_data, lang)
+        except Exception as e:  # an optimisation must not fail the question
+            LOG.warning(f"stt_incremental: {type(e).__name__} taking the speculation, transcribing whole")
+            return None
+
+    def _transcription_of(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: Optional[str],
+                          spec: Optional[Speculation]) -> Tuple[List[Tuple[str, float]], Optional[str], Dict]:
+        """The upload's transcription: the speculation's when there is one and it worked, else a whole one.
+
+        Args:
+            bin_data: The whole upload.
+            sample_rate: Its sample rate.
+            sample_width: Its sample width.
+            lang: The request's language.
+            spec: The speculation ``_take_speculation`` returned.
+
+        Returns:
+            Transcriptions, language, audio context, as ``_decode_audio``.
+        """
+        if spec is not None:
+            incremental = self._incremental
+            try:
+                out = incremental.result(spec)
+                if not any((text or "").strip() for text, _ in (out[0] or [])):
+                    # parakeet sometimes returns nothing for a prefix that ends right after the speech
+                    incremental.stats["empty"] += 1
+                    LOG.warning("stt_incremental: the speculation heard nothing, transcribing whole")
+                    return self._decode_audio(bin_data, sample_rate, sample_width, lang)
+                LOG.info(f"stt_incremental: used the transcription started "
+                         f"{incremental.head_start(spec, len(bin_data) - len(spec.audio))} ms before the upload ended")
+                return out
+            except Exception as e:  # it failed or never came: do what the one-shot path does
+                incremental.missed()
+                LOG.warning(f"stt_incremental: the speculation failed ({type(e).__name__}), transcribing whole")
+        return self._decode_audio(bin_data, sample_rate, sample_width, lang)
 
     def handle_stt_handle_request(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
                                   client: HiveMindClientConnection) -> None:
@@ -753,17 +893,15 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             m = Message("recognizer_loop:speech.recognition.unknown", {"error": "stt_failed"})
             client.send(HiveMessage(HiveMessageType.BUS, payload=m))
 
-        self._run_stt(lambda: self._transcribe_and_handle(bin_data, sample_rate, sample_width, lang, client),
+        spec = self._take_speculation(bin_data, lang, client)
+        self._run_stt(lambda: self._transcribe_and_handle(bin_data, sample_rate, sample_width, lang, client, spec),
                       failed, client)
 
     def _transcribe_and_handle(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
-                               client: HiveMindClientConnection) -> None:
+                               client: HiveMindClientConnection,
+                               spec: Optional[Speculation] = None) -> None:
         """The STT thread's half of ``handle_stt_handle_request``."""
-        audio = AudioData(bin_data, sample_rate, sample_width)
-        audio, audio_context = self.transform_audio(audio)
-        if audio_context.get("stt_lang") and not lang:
-            lang = audio_context["stt_lang"]
-        tx = self.plugins.stt.transcribe(audio, lang)
+        tx, lang, audio_context = self._transcription_of(bin_data, sample_rate, sample_width, lang, spec)
         if tx:
             utts = [t[0].rstrip(" '\"").lstrip(" '\"") for t in tx]
             utts, context = self.transform_utterances(utts, lang)
