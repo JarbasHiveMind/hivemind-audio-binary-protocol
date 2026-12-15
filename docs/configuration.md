@@ -42,6 +42,9 @@ The plugin is configured under the `binary_protocol` key in
 | `metadata_transformers` | List of OVOS metadata transformer plugin names. |
 | `audio_transformers` | List of OVOS audio transformer plugin names applied before STT (an `AudioLanguageDetector` in the chain resolves a missing language). |
 | `tts_transformers` | List of OVOS tts transformer plugin names applied to synthesized audio (on a temp copy — the TTS cache is never mutated). |
+| `early_skill` | Default off. Start the allow-listed read-only intents when the words exist and hold their reply for the satellite's question ([Early skill](early_skill.md)). |
+| `early_skill_allow` | Default none; nothing starts early without it. `fnmatch` patterns on `skill_id` or `skill_id:intent_name`. |
+| `early_skill_ttl_ms`, `early_skill_probe_ms`, `early_skill_wake_words` | Defaults 4000, 500, none. See [Early skill](early_skill.md#configuration). |
 
 Per-plugin settings come from the deployer configuration (mycroft.conf)
 section of the same name; the lists here select which plugins are enabled.
