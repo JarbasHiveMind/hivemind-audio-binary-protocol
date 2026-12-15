@@ -11,6 +11,7 @@ upload stands for, and uses it in place of a whole transcription when it can.
 """
 import os
 import threading
+from collections import Counter
 from queue import Queue
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -20,6 +21,7 @@ from ovos_bus_client.message import Message
 from ovos_plugin_manager.utils.audio import AudioData
 from ovos_utils.log import LOG
 
+from hivemind_audio_binary_protocol.completeness import ReleasePolicy
 from hivemind_audio_binary_protocol.incremental import (DEFAULT_COOLDOWN_SECONDS, DEFAULT_MAX_SPECULATIONS,
                                                         DEFAULT_MAX_TAIL_MS, DEFAULT_MIN_AUDIO_MS,
                                                         DEFAULT_QUIET_MS, DEFAULT_SLOW_MS, DEFAULT_WAIT_SECONDS,
@@ -117,6 +119,10 @@ class ASRHandler:
         self._worker_lock = threading.Lock()
         #: The speculative transcription engine; ``None`` unless ``stt_incremental`` is on.
         self.incremental: Optional[IncrementalSTT] = None
+        #: ``release_on_complete``: whether the words are flagged ``"complete"`` (off unless configured), built on first use.
+        self._release: Optional[ReleasePolicy] = None
+        #: How many answers were flagged complete or not (``True``/``False``); counts only, never the words.
+        self.release_counts: "Counter[bool]" = Counter()
         #: Called with the client, on the transport thread, for each ``handle_transcribe_request`` whose
         #: format is accepted, before its audio is queued. For a feature that must be ready before the
         #: question this request leads to can arrive.
@@ -134,6 +140,15 @@ class ASRHandler:
                 if worker is None:
                     worker = self._worker = SerialWorker("binary-stt")
         return worker
+
+    def release_policy(self) -> ReleasePolicy:
+        """The ``release_*`` settings of the plugin's config block (``completeness.ReleasePolicy``), read once."""
+        policy = self._release
+        if policy is None:
+            policy = self._release = ReleasePolicy.from_config(getattr(self.host, "config", None) or {})
+            if policy.enabled:
+                LOG.info("release_on_complete is on: a satellite is told when the words read as a complete request")
+        return policy
 
     def run(self, job: Callable[[], None], on_error: Callable[[], None],
             client: HiveMindClientConnection) -> None:
@@ -198,7 +213,12 @@ class ASRHandler:
                               spec: Optional[Speculation] = None) -> None:
         """The STT thread's half of ``handle_transcribe_request``."""
         tx, lang, _ = self.transcription_of(bin_data, sample_rate, sample_width, lang, spec)
-        m = Message("recognizer_loop:transcribe.response", {"transcriptions": tx, "lang": lang})
+        data: Dict[str, Any] = {"transcriptions": tx, "lang": lang}
+        complete = self.release_policy().check(tx, lang)
+        if complete is not None:
+            data["complete"] = complete
+            self.release_counts[complete] += 1
+        m = Message("recognizer_loop:transcribe.response", data)
         client.send(HiveMessage(HiveMessageType.BUS, payload=m))
         if self.on_transcribed is not None:
             self.on_transcribed(client, tx)
