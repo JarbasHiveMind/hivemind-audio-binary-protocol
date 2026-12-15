@@ -125,6 +125,7 @@ class ASRHandler:
         #: ``handle_transcribe_request`` has been answered, so nothing it does delays the words.
         self.on_transcribed: Optional[Callable[[HiveMindClientConnection, List[Tuple[str, float]]], None]] = None
 
+    @property
     def worker(self) -> SerialWorker:
         """The thread that runs the binary STT requests, started on first use."""
         worker = self._worker
@@ -155,7 +156,7 @@ class ASRHandler:
                 except Exception as e2:
                     LOG.error(f"could not tell {client.peer} its STT failed: {e2}")
 
-        self.worker().submit(guarded)
+        self.worker.submit(guarded)
 
     def handle_transcribe_request(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
                                   client: HiveMindClientConnection) -> None:
