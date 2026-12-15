@@ -163,3 +163,17 @@ def test_hooks_are_not_called_for_a_refused_format_or_a_handle_request() -> None
     handler.handle_handle_request(PCM, 16000, 2, "fr-fr", make_client())
     handler.worker.join()
     assert called == []
+
+
+def test_a_failing_on_transcribed_hook_does_not_send_a_second_answer() -> None:
+    handler = ASRHandler(Host(HeldSTT()))
+    client = make_client()
+
+    def boom(c, tx) -> None:
+        raise RuntimeError("the hook failed")
+
+    handler.on_transcribed = boom
+    handler.handle_transcribe_request(PCM, 16000, 2, "fr-fr", client)
+    handler.worker.join()
+    replies = bus_replies(client, "recognizer_loop:transcribe.response")
+    assert len(replies) == 1 and "error" not in replies[0].data and replies[0].data["transcriptions"]
