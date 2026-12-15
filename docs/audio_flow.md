@@ -93,7 +93,8 @@ triggering skills.
 `hivemind-core` calls the binary handlers on its transport thread, the one
 that reads and writes every connection of the hub. Both one-shot handlers only
 check the stated format there; the transcription itself runs on the plugin's
-STT thread (`SerialWorker`, started by `_stt_worker()` on first use). The
+STT thread (`SerialWorker` of `ASRHandler` in `asr_handler.py`, started by
+`_stt_worker()` on first use). The
 transport goes on serving the other connections while the STT runs: their
 messages are read and the audio sent to them is written.
 
@@ -125,7 +126,7 @@ With `stt_incremental` on (off by default), `hivemind_audio_binary_protocol/incr
    has been quiet for `stt_incremental_quiet_ms`, `IncrementalSTT` starts a speculative transcription of the audio
    received so far. It runs on a pool of its own (`stt-spec` threads), never on the STT thread and never in the
    prefetch pool.
-3. When the upload ends, `handle_stt_*_request` asks `IncrementalSTT.take()` whether the latest speculation stands
+3. When the upload ends, `ASRHandler` (behind `handle_stt_*_request`) asks `IncrementalSTT.take()` whether the latest speculation stands
    for it: its audio must be the exact beginning of the upload and only quiet may follow (at most
    `stt_incremental_max_tail_ms`). If so, the STT thread waits for that transcription and answers with it. If not
    (the person spoke again, the speculation failed, the stream was not followed) the whole upload is transcribed

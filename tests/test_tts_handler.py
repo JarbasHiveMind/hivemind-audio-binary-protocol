@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 from ovos_bus_client.message import Message
 
 from hivemind_audio_binary_protocol.protocol import AudioBinaryProtocol
-from hivemind_audio_binary_protocol.tts_handler import TTSHandler
+from hivemind_audio_binary_protocol.tts_handler import MAX_PENDING_PREFETCH, TTSHandler
 from tests.test_tts_prefetch_small import (CountingTTS, Client, OTHER, PEER, SENTENCE, cache_dir,  # noqa: F401
                                            make_protocol, speak, synth, wait_for)
 
@@ -101,3 +101,15 @@ def test_protocol_delegates_to_its_handler(cache_dir: str) -> None:  # noqa: F81
     wait_for(lambda: tts.calls)
     proto.get_tts(synth())
     assert tts.calls == [SENTENCE]
+
+
+def test_prefetches_waiting_behind_a_slow_synthesis_are_bounded(cache_dir: str) -> None:  # noqa: F811
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()
+    handler = TTSHandler(Host(tts, Client()))
+    for i in range(MAX_PENDING_PREFETCH + 4):
+        handler.prefetch(speak(f"{SENTENCE} {i}"))
+    wait_for(lambda: len(tts.calls) == 1)
+    assert len(handler.synths) == MAX_PENDING_PREFETCH
+    tts.gate.set()
+    wait_for(lambda: not handler.synths)

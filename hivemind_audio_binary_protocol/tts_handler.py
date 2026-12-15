@@ -6,7 +6,7 @@ later ``speak:synth`` joins that synthesis instead of starting its own. ``AudioB
 """
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 from ovos_bus_client.message import Message
 from ovos_bus_client.util import get_message_lang
