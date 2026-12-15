@@ -315,8 +315,8 @@ class ASRHandler:
         Returns:
             Transcriptions, language, audio context, as ``decode``.
         """
-        if spec is not None:
-            incremental = self.incremental
+        incremental = self.incremental  # read once: stop_incremental() may clear it while this job waits in the queue
+        if spec is not None and incremental is not None:
             out = None
             try:
                 out = incremental.result(spec)

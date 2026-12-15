@@ -154,7 +154,7 @@ Which questions are followed and when the feature steps aside:
 - Requests per upload: at most `stt_incremental_max_speculations` speculative requests plus one whole-upload request
   when no speculation can be used, which is three with the defaults. `stt_incremental_max_pending` and the
   cool-down count speculative requests only; the whole-upload fallback is always made.
-- Before its first speculation an upload is put to the hub's binary admission (`policy_chain.review_binary` on the
+- Before each speculation an upload is put to the hub's binary admission (`policy_chain.review_binary` on the
   audio so far); a refusal ends the following of that upload (`refused`), so the recogniser never hears audio the hub
   would refuse. A hub without that chain follows nothing. Only connections of the hub this protocol serves are
   followed, although the tap sees every connection in the process. An upload longer than five minutes is not followed.
