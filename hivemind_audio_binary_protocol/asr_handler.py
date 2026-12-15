@@ -7,7 +7,7 @@ connection while the STT runs. ``AudioBinaryProtocol`` only delegates to it.
 """
 import threading
 from queue import Queue
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hivemind_bus_client.message import HiveMessage, HiveMessageType
 from hivemind_core.protocol import HiveMindClientConnection
@@ -92,8 +92,15 @@ class ASRHandler:
             host: The protocol that owns this handler.
         """
         self.host = host
-        self._worker = None
+        self._worker: Optional[SerialWorker] = None
         self._worker_lock = threading.Lock()
+        #: Called with the client, on the transport thread, for each ``handle_transcribe_request`` whose
+        #: format is accepted, before its audio is queued. For a feature that must be ready before the
+        #: question this request leads to can arrive.
+        self.on_transcribe_request: Optional[Callable[[HiveMindClientConnection], None]] = None
+        #: Called with the client and the transcriptions, on the STT thread, once a
+        #: ``handle_transcribe_request`` has been answered, so nothing it does delays the words.
+        self.on_transcribed: Optional[Callable[[HiveMindClientConnection, List[Tuple[str, float]]], None]] = None
 
     def worker(self) -> SerialWorker:
         """The thread that runs the binary STT requests, started on first use."""
@@ -157,6 +164,8 @@ class ASRHandler:
                         {"transcriptions": [], "lang": lang, "error": "stt_failed"})
             client.send(HiveMessage(HiveMessageType.BUS, payload=m))
 
+        if self.on_transcribe_request is not None:
+            self.on_transcribe_request(client)
         self.run(lambda: self._transcribe_and_reply(bin_data, sample_rate, sample_width, lang, client),
                  failed, client)
 
@@ -170,6 +179,8 @@ class ASRHandler:
         tx = self.host.plugins.stt.transcribe(audio, lang)
         m = Message("recognizer_loop:transcribe.response", {"transcriptions": tx, "lang": lang})
         client.send(HiveMessage(HiveMessageType.BUS, payload=m))
+        if self.on_transcribed is not None:
+            self.on_transcribed(client, tx)
 
     def handle_handle_request(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
                               client: HiveMindClientConnection) -> None:

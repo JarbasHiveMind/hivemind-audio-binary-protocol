@@ -92,3 +92,29 @@ def test_one_worker_per_handler_and_per_protocol() -> None:
     assert isinstance(proto.asr_handler, ASRHandler) and proto.asr_handler is proto.asr_handler
     assert proto._stt_worker() is proto.asr_handler.worker()
     assert isinstance(proto, AudioBinaryProtocol)
+
+
+def test_hooks_see_a_transcribe_request_before_it_is_queued_and_its_words_after_the_reply() -> None:
+    stt = HeldSTT()
+    stt.gate.clear()
+    handler = ASRHandler(Host(stt))
+    client = make_client()
+    seen: list = []
+    handler.on_transcribe_request = lambda c: seen.append(("request", c, threading.current_thread().name))
+    handler.on_transcribed = lambda c, tx: seen.append(("words", tx, len(client.sent)))
+    handler.handle_transcribe_request(PCM, 16000, 2, "fr-fr", client)
+    assert seen == [("request", client, threading.current_thread().name)]  # on the caller, STT still held
+    stt.gate.set()
+    handler.worker().join()
+    assert seen[1:] == [("words", [("words 1", 1.0)], 1)]  # after the reply left
+
+
+def test_hooks_are_not_called_for_a_refused_format_or_a_handle_request() -> None:
+    handler = ASRHandler(Host(HeldSTT()))
+    called: list = []
+    handler.on_transcribe_request = lambda c: called.append("request")
+    handler.on_transcribed = lambda c, tx: called.append("words")
+    handler.handle_transcribe_request(PCM, 44100, 2, "fr-fr", make_client())
+    handler.handle_handle_request(PCM, 16000, 2, "fr-fr", make_client())
+    handler.worker().join()
+    assert called == []
