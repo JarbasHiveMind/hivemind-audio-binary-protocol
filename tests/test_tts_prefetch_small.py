@@ -120,7 +120,7 @@ def test_speak_synth_joins_the_prefetch(cache_dir: str) -> None:
     asker.join(10)
     assert tts.calls == [SENTENCE]
     assert len(client.sent) == 1
-    wait_for(lambda: not proto._synths)  # the finished future removes itself
+    wait_for(lambda: not proto.tts_handler.synths)  # the finished future removes itself
 
 
 def test_failed_synthesis_falls_back_to_a_direct_call(cache_dir: str) -> None:
@@ -147,16 +147,16 @@ def test_a_request_never_waits_behind_another_sentences_prefetch(cache_dir: str)
     proto.agent_protocol.bus.emit(speak())  # runs, held open by the gate
     wait_for(lambda: tts.calls == [SENTENCE])
     proto.agent_protocol.bus.emit(speak(OTHER))  # queued behind it
-    wait_for(lambda: len(proto._synths) == 2)
+    wait_for(lambda: len(proto.tts_handler.synths) == 2)
     asker = threading.Thread(target=proto.handle_speak_synth, args=(synth(OTHER),))
     asker.start()
     # the queued prefetch is cancelled and the request synthesises at once
     wait_for(lambda: tts.calls == [SENTENCE, OTHER])
-    assert len(proto._synths) == 1
+    assert len(proto.tts_handler.synths) == 1
     tts.gate.set()
     asker.join(10)
     assert len(client.sent) == 1
-    wait_for(lambda: not proto._synths)
+    wait_for(lambda: not proto.tts_handler.synths)
     assert tts.calls == [SENTENCE, OTHER]  # the cancelled prefetch never ran
 
 
@@ -171,7 +171,7 @@ def test_the_prefetches_waiting_behind_a_slow_synthesis_are_bounded(cache_dir: s
         proto.agent_protocol.bus.emit(speak(sentence))
     wait_for(lambda: len(tts.calls) == 1)
     time.sleep(0.2)
-    assert len(proto._synths) == limit, "the queue of prefetches is not bounded"
+    assert len(proto.tts_handler.synths) == limit, "the queue of prefetches is not bounded"
 
     skipped = sentences[-1]  # no prefetch for it: speak:synth still synthesises it on its own
     tts.gate.set()

@@ -318,16 +318,14 @@ def test_the_final_transcription_does_not_wait_behind_a_speculation_it_does_not_
     proto = make_proto(stt, {"stt_incremental_max_speculations": 1})
     try:
         board = Board()
-        held = threading.Event()
         real = stt.transcribe
 
-        def slow_first(audio, lang=None):
-            if not held.is_set():
-                held.set()
-                time.sleep(1.5)  # the speculation is slow; the whole transcription is not
+        def slow_speculation(audio, lang=None):
+            if len(audio.frame_data) < len(PAUSED):  # the speculation, whichever worker starts first
+                time.sleep(1.5)  # it is slow; the whole transcription is not
             return real(audio, lang)
 
-        stt.transcribe = slow_first
+        stt.transcribe = slow_speculation
         started = time.monotonic()
         board.upload(proto, PAUSED)
         settle(proto)

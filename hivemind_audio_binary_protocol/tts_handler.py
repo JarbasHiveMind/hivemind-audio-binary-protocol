@@ -43,12 +43,12 @@ class TTSHandler:
         """
         self.host = host
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
-        #: The syntheses queued or running ahead, by ``key()``.
+        #: The syntheses queued or running ahead, by ``get_cache_key()``.
         self.synths: Dict[Tuple[str, str], Future] = {}
         self.lock = threading.Lock()
 
     @staticmethod
-    def key(utterance: str, ctxt: Any) -> Tuple[str, str]:
+    def get_cache_key(utterance: str, ctxt: Any) -> Tuple[str, str]:
         """The sentence and voice a synthesis is for, as the TTS cache keys it."""
         return str(ctxt.tts_id), hash_sentence(utterance)
 
@@ -66,7 +66,7 @@ class TTSHandler:
         ctxt = tts._get_ctxt({"message": message})
         wav = None
         with self.lock:
-            ahead = self.synths.get(self.key(utterance, ctxt))
+            ahead = self.synths.get(self.get_cache_key(utterance, ctxt))
         # a prefetch still queued is cancelled and done here instead; one
         # already running is the same work, so wait for it
         if ahead is not None and not ahead.cancel():
@@ -86,7 +86,7 @@ class TTSHandler:
             utterance: The sentence, after dialog transformers.
             ctxt: The TTS plugin's context (voice, language).
         """
-        key = self.key(utterance, ctxt)
+        key = self.get_cache_key(utterance, ctxt)
         with self.lock:
             if key in self.synths or len(self.synths) >= MAX_PENDING_PREFETCH:
                 return  # one is queued already, or the pool is behind: speak:synth then synthesises on its own

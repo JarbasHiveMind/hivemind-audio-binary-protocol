@@ -192,6 +192,9 @@ class QuietTracker:
         self.peak = 0.0
         self.quiet_frames = 0
         self.speech_seen = False
+        self._offset = 0  # bytes of whole frames fed so far
+        #: The offset where the last window that was not quiet ended: every window ending after it is quiet.
+        self.loud_end = 0
 
     @staticmethod
     def _level(powers: List[float]) -> float:
@@ -204,6 +207,7 @@ class QuietTracker:
         whole = len(data) - len(data) % FRAME_BYTES
         self._rest = data[whole:]
         for power in _frame_powers(data[:whole]):
+            self._offset += FRAME_BYTES
             self._powers.append(power)
             if len(self._powers) > 3:
                 del self._powers[0]
@@ -215,6 +219,8 @@ class QuietTracker:
             self.peak = max(self.peak, level)
             self.speech_seen = self.speech_seen or self.peak >= self.speech_ratio * self.floor
             self.quiet_frames = self.quiet_frames + 1 if level <= self.quiet_ratio * self.floor else 0
+            if self.quiet_frames == 0:
+                self.loud_end = self._offset
 
     @property
     def quiet_ms(self) -> int:
@@ -231,7 +237,15 @@ class QuietTracker:
             powers.append(power)
             if self._level(powers) > self.quiet_ratio * self.floor:
                 return False
-        # a partial frame at the end is shorter than 20 ms: it cannot hold a syllable
+        # a partial frame at the end is shorter than 20 ms: it cannot hold a syllable, but it is judged on its own
+        rest = data[len(data) - len(data) % FRAME_BYTES:]
+        rest = rest[:len(rest) - len(rest) % SAMPLE_WIDTH]
+        if rest:
+            samples = array.array("h", rest)
+            if sys.byteorder == "big":
+                samples.byteswap()
+            if (sum(map(operator.mul, samples, samples)) / len(samples)) ** 0.5 > self.quiet_ratio * self.floor:
+                return False
         return True
 
 
@@ -254,7 +268,6 @@ class _Stream:
     complete: bool = False  # the upload's last chunk is in
     ignored: bool = False  # the upload is not followed (language off the list, refused, too long); only its end is watched
     client: Any = None  # the connection the upload comes from
-    admitted: Optional[bool] = None  # the hub's binary admission of the audio so far, asked once, before the first speculation
     touched: float = field(default_factory=time.monotonic)
 
 
@@ -300,7 +313,8 @@ class IncrementalSTT:
             owns: ``owns(client)`` says whether a connection belongs to the hub this engine works for; the tap sees
                 every connection in the process, so a connection of another hub is not followed. ``None`` follows all.
             admit: ``admit(client, audio)`` says whether the hub's binary admission would let that audio in; asked
-                once per upload, before its first speculation, so the recogniser never hears audio the hub refuses.
+                before every speculation of an upload, so the recogniser never hears audio the hub refuses, even when
+                a client's rights change in the middle of it.
                 ``None`` admits all.
         """
         self._transcribe = transcribe
@@ -403,16 +417,16 @@ class IncrementalSTT:
             self.stats["backed_off"] += 1
             return
         audio = bytes(stream.audio[:len(stream.audio) - len(stream.audio) % SAMPLE_WIDTH])  # whole samples only
-        if self.admit is not None and stream.admitted is None:
+        if self.admit is not None:  # asked before every speculation: a client's rights can change mid-upload
             try:
-                stream.admitted = bool(stream.client is not None and self.admit(stream.client, audio))
+                admitted = bool(stream.client is not None and self.admit(stream.client, audio))
             except Exception as e:  # no admission decision: do not send the audio anywhere
                 LOG.warning(f"stt_incremental: the admission check failed ({type(e).__name__}); not following")
-                stream.admitted = False
-        if stream.admitted is False:
-            stream.ignored = True
-            self.stats["refused"] += 1
-            return
+                admitted = False
+            if not admitted:
+                stream.ignored = True
+                self.stats["refused"] += 1
+                return
         stream.armed = False
         md = stream.header.metadata
         with self._lock:
@@ -480,7 +494,7 @@ class IncrementalSTT:
         seen = len(stream.audio)
         if seen < prefix or seen > len(bin_data) or bin_data[prefix:seen] != bytes(stream.audio[prefix:seen]):
             return False
-        if seen - prefix > (stream.tracker.quiet_frames + 1) * FRAME_BYTES:
+        if stream.tracker.loud_end > prefix:  # a window that was not quiet ended after the speculated audio
             return False
         return stream.tracker.is_quiet(bin_data[seen:])
 
@@ -538,33 +552,39 @@ _tap_original: Optional[Callable[..., Any]] = None
 _tap_engines: Set["IncrementalSTT"] = set()
 
 
-def _tapped_decode(self: HiveMindClientConnection, payload: Any) -> Any:
-    """``HiveMindClientConnection.decode``, then a look at the message being reassembled.
+def _make_tapped_decode(original: Callable[..., Any]) -> Callable[..., Any]:
+    """The wrapper that goes in place of ``HiveMindClientConnection.decode``, bound to the decoder it wraps, so a
+    decode that started before ``remove_tap`` still has its decoder.
+
+    It calls ``original``, then looks at the message being reassembled.
 
     ``NoiseTransport.decrypt_frame`` buffers the chunks of a multi-chunk message and returns ``None`` until the last
     one; the buffer is what the engines read. A failure here must never fail the connection: the tap logs it once
     and the engines stop following that connection.
     """
-    message = _tap_original(self, payload)
-    engines = tuple(_tap_engines)
-    if not engines:
-        return message
-    try:
-        if message is not None:
-            for engine in engines:
-                engine.on_message(self.peer)
+    def tapped_decode(self: HiveMindClientConnection, payload: Any) -> Any:
+        message = original(self, payload)
+        engines = tuple(_tap_engines)
+        if not engines:
             return message
-        transport = getattr(self, "noise_transport", None)
-        frame = getattr(transport, "_reasm", None)
-        if frame is not None and not getattr(transport, "_reasm_is_json", False):
+        try:
+            if message is not None:
+                for engine in engines:
+                    engine.on_message(self.peer)
+                return message
+            transport = getattr(self, "noise_transport", None)
+            frame = getattr(transport, "_reasm", None)
+            if frame is not None and not getattr(transport, "_reasm_is_json", False):
+                for engine in engines:
+                    engine.on_partial(self.peer, frame, self)
+        except Exception as e:  # never fail a connection for an optimisation
+            LOG.warning(f"stt_incremental: following {getattr(self, 'peer', '?')} failed ({type(e).__name__}); "
+                        f"it is transcribed whole")
             for engine in engines:
-                engine.on_partial(self.peer, frame, self)
-    except Exception as e:  # never fail a connection for an optimisation
-        LOG.warning(f"stt_incremental: following {getattr(self, 'peer', '?')} failed ({type(e).__name__}); "
-                    f"it is transcribed whole")
-        for engine in engines:
-            engine.drop(getattr(self, "peer", ""))
-    return message
+                engine.drop(getattr(self, "peer", ""))
+        return message
+
+    return tapped_decode
 
 
 def install_tap(engine: IncrementalSTT) -> None:
@@ -573,7 +593,7 @@ def install_tap(engine: IncrementalSTT) -> None:
     with _tap_lock:
         if _tap_original is None:
             _tap_original = HiveMindClientConnection.decode
-            HiveMindClientConnection.decode = _tapped_decode
+            HiveMindClientConnection.decode = _make_tapped_decode(_tap_original)
         _tap_engines.add(engine)
 
 
