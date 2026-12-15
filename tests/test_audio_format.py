@@ -85,6 +85,7 @@ def test_transcribe_request_in_the_default_format_still_works():
     client = _make_client()
 
     proto.handle_stt_transcribe_request(b"\x00" * 32, 16000, 2, "en-us", client)
+    proto._stt_worker().join()  # the STT runs off the transport thread
 
     assert proto.plugins.stt.transcribe.called
     replies = [m for m in client.sent
@@ -97,6 +98,7 @@ def test_handle_request_in_the_default_format_still_reaches_the_agent():
     client = _make_client()
 
     proto.handle_stt_handle_request(b"\x00" * 32, 16000, 2, "en-us", client)
+    proto._stt_worker().join()  # the STT runs off the transport thread
 
     assert proto.plugins.stt.transcribe.called
     assert proto.hm_protocol.handle_inject_agent_msg.called

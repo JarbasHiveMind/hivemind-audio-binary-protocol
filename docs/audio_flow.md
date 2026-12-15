@@ -88,6 +88,77 @@ This mode does **not** trigger the WakeWord pipeline and does **not** inject an
 utterance into the bus. Use it when the satellite only needs a transcription without
 triggering skills.
 
+### STT thread
+
+`hivemind-core` calls the binary handlers on its transport thread, the one
+that reads and writes every connection of the hub. Both one-shot handlers only
+check the stated format there; the transcription itself runs on the plugin's
+STT thread (`SerialWorker` of `ASRHandler` in `asr_handler.py`, started by
+`_stt_worker()` on first use). The
+transport goes on serving the other connections while the STT runs: their
+messages are read and the audio sent to them is written.
+
+One thread runs the transcriptions one at a time, in the order the frames
+arrived, as the transport thread did, so a client gets its replies in the
+order it sent its audio. When `STT_MAX_PENDING` (8) requests already wait, the
+transport thread blocks on the next one until the STT thread takes one, so a
+peer can not queue unbounded audio. An STT failure is answered rather than
+raised (raising made `hivemind-core` close the connection with 1011): a
+transcription request gets `recognizer_loop:transcribe.response` with
+`"transcriptions": []` and `"error": "stt_failed"`, a handle request gets
+`recognizer_loop:speech.recognition.unknown` with `"error": "stt_failed"`.
+
+### Incremental STT (`stt_incremental`)
+
+A satellite that sends its question as one binary message (`STT_AUDIO_TRANSCRIBE` or `STT_AUDIO_HANDLE`) sends it in
+Noise chunks while the person is still finishing the sentence (a Thalovant Mini: 3200 bytes, 100 ms of audio, per
+chunk, ending with 300 ms of quiet). `NoiseTransport.decrypt_frame` in hivemind-bus-client buffers the chunks and
+hands hivemind-core the message only when the last one is in, so the recogniser used to start after the upload.
+
+With `stt_incremental` on (off by default), `hivemind_audio_binary_protocol/incremental.py` follows the chunks:
+
+1. `install_tap()` wraps `HiveMindClientConnection.decode`. After each chunk that only advanced a reassembly it
+   hands the buffer to `IncrementalSTT.on_partial()` on the transport thread (a header parse on the first chunk, then
+   0.13 ms of arithmetic per 100 ms of audio). A failure in the tap is logged once and that connection is
+   transcribed whole.
+2. `parse_stream_header()` reads the WIRE-1 frame header from the first chunk: only STT payload types at 16 kHz
+   16-bit are followed. `QuietTracker` follows the level of the audio; once speech has been heard and the stream
+   has been quiet for `stt_incremental_quiet_ms`, `IncrementalSTT` starts a speculative transcription of the audio
+   received so far. It runs on a pool of its own (`stt-spec` threads), never on the STT thread and never in the
+   prefetch pool.
+3. When the upload ends, `ASRHandler` (behind `handle_stt_*_request`) asks `IncrementalSTT.take()` whether the latest speculation stands
+   for it: its audio must be the exact beginning of the upload and only quiet may follow (at most
+   `stt_incremental_max_tail_ms`). If so, the STT thread waits for that transcription and answers with it. If not
+   (the person spoke again, the speculation failed, the stream was not followed) the whole upload is transcribed
+   exactly as before.
+
+A hit answers the satellite with the same message, in the same order, as the one-shot path. A question with a
+long pause inside it can start up to `stt_incremental_max_speculations` speculations; the ones not used are paid
+for and thrown away. Audio transformers in the config switch the feature off (they may change the audio or pick
+the language from all of it). `IncrementalSTT.stats` counts how uploads ended (`hits`, `speech_again`,
+`not_followed`, `failed`, `empty`, `language_off`, `backed_off`, `refused`); nothing said is logged, and the counters are
+written to the log every 50 uploads.
+
+Which questions are followed and when the feature steps aside:
+
+- `stt_incremental_langs` (environment `HIVEMIND_AUDIO_STT_INCREMENTAL_LANGS`, a list or a comma separated string)
+  names the languages whose uploads are followed, by primary subtag (`fr` stands for `fr-FR` and `fr_CA`). An
+  upload whose metadata names another language, or none, is transcribed whole. The default is the list in
+  `incremental.PROVEN_LANGS`; `*` follows every language.
+- A speculation that returns no text is not used: the upload is transcribed whole (`empty`).
+- The end of the upload waits at most `stt_incremental_wait_ms` for its speculation; after that the upload is
+  transcribed whole and the speculation's answer is ignored (`failed`).
+- A speculation that fails or takes longer than `stt_incremental_slow_ms` switches speculations off for
+  `stt_incremental_cooldown_s` (`backed_off` counts the uploads that were not followed in that time), and
+  `stt_incremental_max_pending` bounds the speculations in flight across the hub.
+- Requests per upload: at most `stt_incremental_max_speculations` speculative requests plus one whole-upload request
+  when no speculation can be used, which is three with the defaults. `stt_incremental_max_pending` and the
+  cool-down count speculative requests only; the whole-upload fallback is always made.
+- Before each speculation an upload is put to the hub's binary admission (`policy_chain.review_binary` on the
+  audio so far); a refusal ends the following of that upload (`refused`), so the recogniser never hears audio the hub
+  would refuse. A hub without that chain follows nothing. Only connections of the hub this protocol serves are
+  followed, although the tap sees every connection in the process. An upload longer than five minutes is not followed.
+
 ## STT handle request (one-shot + bus injection)
 
 Like transcription, but after STT the plugin:
