@@ -93,7 +93,8 @@ triggering skills.
 `hivemind-core` calls the binary handlers on its transport thread, the one
 that reads and writes every connection of the hub. Both one-shot handlers only
 check the stated format there; the transcription itself runs on the plugin's
-STT thread (`SerialWorker`, started by `_stt_worker()` on first use). The
+STT thread (`SerialWorker` of `ASRHandler` in `asr_handler.py`, started by
+`_stt_worker()` on first use). The
 transport goes on serving the other connections while the STT runs: their
 messages are read and the audio sent to them is written.
 
