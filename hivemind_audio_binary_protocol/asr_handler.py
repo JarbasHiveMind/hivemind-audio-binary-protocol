@@ -117,6 +117,13 @@ class ASRHandler:
         self._worker_lock = threading.Lock()
         #: The speculative transcription engine; ``None`` unless ``stt_incremental`` is on.
         self.incremental: Optional[IncrementalSTT] = None
+        #: Called with the client, on the transport thread, for each ``handle_transcribe_request`` whose
+        #: format is accepted, before its audio is queued. For a feature that must be ready before the
+        #: question this request leads to can arrive.
+        self.on_transcribe_request: Optional[Callable[[HiveMindClientConnection], None]] = None
+        #: Called with the client and the transcriptions, on the STT thread, once a
+        #: ``handle_transcribe_request`` has been answered, so nothing it does delays the words.
+        self.on_transcribed: Optional[Callable[[HiveMindClientConnection, List[Tuple[str, float]]], None]] = None
 
     def worker(self) -> SerialWorker:
         """The thread that runs the binary STT requests, started on first use."""
@@ -180,6 +187,8 @@ class ASRHandler:
                         {"transcriptions": [], "lang": lang, "error": "stt_failed"})
             client.send(HiveMessage(HiveMessageType.BUS, payload=m))
 
+        if self.on_transcribe_request is not None:
+            self.on_transcribe_request(client)
         spec = self.take_speculation(bin_data, lang, client)
         self.run(lambda: self._transcribe_and_reply(bin_data, sample_rate, sample_width, lang, client, spec),
                  failed, client)
@@ -191,6 +200,8 @@ class ASRHandler:
         tx, lang, _ = self.transcription_of(bin_data, sample_rate, sample_width, lang, spec)
         m = Message("recognizer_loop:transcribe.response", {"transcriptions": tx, "lang": lang})
         client.send(HiveMessage(HiveMessageType.BUS, payload=m))
+        if self.on_transcribed is not None:
+            self.on_transcribed(client, tx)
 
     def handle_handle_request(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
                               client: HiveMindClientConnection) -> None:
