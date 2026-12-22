@@ -1,6 +1,10 @@
 """``TTSHandler`` used on its own, with a small host, and through the protocol's delegates."""
+import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 
@@ -97,3 +101,27 @@ def test_protocol_delegates_to_its_handler(cache_dir: str) -> None:  # noqa: F81
     wait_for(lambda: tts.calls)
     proto.get_tts(synth())
     assert tts.calls == [SENTENCE]
+
+
+def test_a_hung_and_a_queued_prefetch_do_not_hold_the_process_at_exit(tmp_path) -> None:
+    script = f"""
+import sys, time
+from unittest.mock import MagicMock
+from hivemind_audio_binary_protocol.tts_handler import TTSHandler
+
+class Ctxt:
+    tts_id = "hung"
+
+host = MagicMock()
+host.hm_protocol.clients = {{"peer": object()}}
+host.plugins.tts.enable_cache = False
+host.plugins.tts.synth = lambda *a: time.sleep(600)
+handler = TTSHandler(host)
+handler.synth_ahead("hangs", Ctxt(), ["peer"])
+handler.synth_ahead("queued", Ctxt(), ["peer"])
+time.sleep(0.5)
+print("leaving", flush=True)
+"""
+    done = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).parents[1], env=os.environ,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and "leaving" in done.stdout, done.stderr

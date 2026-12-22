@@ -6,12 +6,14 @@ later ``speak:synth`` joins that synthesis instead of starting its own. ``AudioB
 Nothing is prefetched while dialog transformers are loaded, or with the TTS cache off.
 """
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from typing import Any, Dict, Iterable, Optional, Set, Tuple
 
 from ovos_bus_client.message import Message
 from ovos_plugin_manager.utils.tts_cache import hash_sentence
 from ovos_utils.log import LOG
+
+from hivemind_audio_binary_protocol.asr_handler import SerialWorker
 
 
 class TTSHost:
@@ -40,7 +42,9 @@ class TTSHandler:
             host: The protocol that owns this handler.
         """
         self.host = host
-        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
+        # a daemon thread: a synthesis that hangs or waits must not hold the
+        # process at exit. Unbounded, so that ``speak`` is never blocked.
+        self.worker = SerialWorker("tts", max_pending=0)
         #: The syntheses queued or running ahead, by ``get_cache_key()``.
         self.synths: Dict[Tuple[str, str], Future] = {}
         #: The peers each of ``synths`` is for.
@@ -99,7 +103,7 @@ class TTSHandler:
                 self.peers[key].update(peers)
                 return
             self.peers[key] = set(peers)
-            future = self.synths[key] = self.pool.submit(self._synth, utterance, ctxt, key)
+            future = self.synths[key] = Future()
 
         def forget(done: Future) -> None:
             with self.lock:
@@ -108,6 +112,16 @@ class TTSHandler:
                     del self.peers[key]
 
         future.add_done_callback(forget)
+
+        def job() -> None:
+            if not future.set_running_or_notify_cancel():
+                return  # a request cancelled it and does the work itself
+            try:
+                future.set_result(self._synth(utterance, ctxt, key))
+            except BaseException as e:  # a request may be waiting for the future
+                future.set_exception(e)
+
+        self.worker.submit(job)
 
     def _synth(self, utterance: str, ctxt: Any, ahead: Optional[Tuple[str, str]] = None) -> Optional[tuple]:
         """Return the cached audio, or call the engine when no other call is in it.
