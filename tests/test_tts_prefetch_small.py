@@ -204,3 +204,30 @@ def test_no_prefetch_while_a_dialog_transformer_is_loaded(cache_dir: str) -> Non
     proto.handle_speak_synth(synth())
     assert rewriter.calls == [SENTENCE]
     assert tts.calls == [SENTENCE + " Voilà."]
+
+
+def test_a_second_speak_keeps_the_running_prefetch(cache_dir: str) -> None:
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()
+    client = Client()
+    proto = make_protocol(tts, client)
+    proto.agent_protocol.bus.emit(speak())
+    wait_for(lambda: tts.calls)
+    proto.agent_protocol.bus.emit(speak())
+    asker = threading.Thread(target=proto.handle_speak_synth, args=(synth(),))
+    asker.start()
+    time.sleep(0.2)
+    assert tts.calls == [SENTENCE], "the request started a second synthesis beside the running one"
+    tts.gate.set()
+    asker.join(10)
+    assert tts.calls == [SENTENCE]
+    assert len(client.sent) == 1
+
+
+def test_prefetch_when_destination_is_one_peer_string(cache_dir: str) -> None:
+    tts = CountingTTS(cache_dir)
+    proto = make_protocol(tts, Client())
+    reply = speak()
+    reply.context["destination"] = PEER  # the form Message.reply produces
+    proto.agent_protocol.bus.emit(reply)
+    wait_for(lambda: tts.calls == [SENTENCE])
