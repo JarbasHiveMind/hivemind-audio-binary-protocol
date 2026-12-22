@@ -7,7 +7,7 @@ Nothing is prefetched while dialog transformers are loaded.
 """
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 from ovos_bus_client.message import Message
 from ovos_plugin_manager.utils.tts_cache import hash_sentence

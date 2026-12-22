@@ -178,7 +178,10 @@ class ASRHandler:
             client.send(HiveMessage(HiveMessageType.BUS, payload=m))
 
         if self.on_transcribe_request is not None:
-            self.on_transcribe_request(client)
+            try:
+                self.on_transcribe_request(client)
+            except Exception as e:  # the hook must not fail the connection or lose the request
+                LOG.exception(f"on_transcribe_request failed for {client.peer}: {e}")
         self.run(lambda: self._transcribe_and_reply(bin_data, sample_rate, sample_width, lang, client),
                  failed, client)
 

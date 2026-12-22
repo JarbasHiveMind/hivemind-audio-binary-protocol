@@ -144,3 +144,17 @@ def test_a_failing_on_transcribed_hook_does_not_send_a_second_answer() -> None:
     handler.worker.join()
     replies = bus_replies(client, "recognizer_loop:transcribe.response")
     assert len(replies) == 1 and "error" not in replies[0].data and replies[0].data["transcriptions"]
+
+
+def test_a_failing_on_transcribe_request_hook_does_not_lose_the_request() -> None:
+    handler = ASRHandler(Host(HeldSTT()))
+    client = make_client()
+
+    def boom(c) -> None:
+        raise RuntimeError("the hook failed")
+
+    handler.on_transcribe_request = boom
+    handler.handle_transcribe_request(PCM, 16000, 2, "fr-fr", client)
+    handler.worker.join()
+    reply, = bus_replies(client, "recognizer_loop:transcribe.response")
+    assert reply.data["transcriptions"]

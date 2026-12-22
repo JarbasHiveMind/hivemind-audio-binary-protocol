@@ -1,12 +1,8 @@
 """``TTSHandler`` used on its own, with a small host, and through the protocol's delegates."""
 import threading
 from types import SimpleNamespace
-from typing import Any, Dict, Tuple
-from unittest.mock import MagicMock
 
-from ovos_bus_client.message import Message
 
-from hivemind_audio_binary_protocol.protocol import AudioBinaryProtocol
 from hivemind_audio_binary_protocol.tts_handler import TTSHandler
 from tests.test_tts_prefetch_small import (CountingTTS, Client, OTHER, PEER, SENTENCE, cache_dir,  # noqa: F401
                                            make_protocol, speak, synth, wait_for)
