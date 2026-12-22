@@ -31,6 +31,7 @@ class TTSHandler:
 
     The engine runs one synthesis at a time, because a TTS plugin does not have
     to be thread-safe. A request goes before every prefetch that has not started.
+    A sentence that is in the TTS cache needs no engine and does not wait.
     """
 
     def __init__(self, host: TTSHost) -> None:
@@ -109,7 +110,7 @@ class TTSHandler:
         future.add_done_callback(forget)
 
     def _synth(self, utterance: str, ctxt: Any, ahead: Optional[Tuple[str, str]] = None) -> Optional[tuple]:
-        """Call the engine when no other call is in it.
+        """Return the cached audio, or call the engine when no other call is in it.
 
         Args:
             utterance: The sentence.
@@ -121,6 +122,15 @@ class TTSHandler:
         Returns:
             What the plugin's ``synth`` returns, or None for a skipped prefetch.
         """
+        # read the entry here: tts.synth outside the gate would run the engine
+        # if the entry were evicted between a check and the call. An entry is
+        # added only after its file is written.
+        tts = self.host.plugins.tts
+        if tts.enable_cache:
+            try:
+                return ctxt.get_from_cache(utterance, tts.audio_ext, tts.config)
+            except (FileNotFoundError, KeyError):
+                pass  # not cached, or evicted just now
         with self.engine:
             if ahead is None:
                 self.asking += 1

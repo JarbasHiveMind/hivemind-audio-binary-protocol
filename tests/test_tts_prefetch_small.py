@@ -5,6 +5,7 @@ The TTS is a real ``ovos_plugin_manager`` TTS template whose ``get_tts``
 counts calls and can be held open, so each test checks how many times the
 engine ran.
 """
+import os
 import tempfile
 import threading
 import time
@@ -265,3 +266,41 @@ def test_a_queued_prefetch_runs_only_while_somebody_can_still_ask(cache_dir: str
     tts.gate.set()
     wait_for(lambda: not proto.tts_handler.synths)
     assert tts.calls == ([SENTENCE, OTHER] if second_listener else [SENTENCE])
+
+
+def test_a_cached_sentence_does_not_wait_for_a_running_synthesis(cache_dir: str) -> None:
+    tts = CountingTTS(cache_dir)
+    client = Client()
+    proto = make_protocol(tts, client)
+    proto.handle_speak_synth(synth(OTHER))  # now cached
+    tts.gate.clear()
+    proto.agent_protocol.bus.emit(speak())  # runs, held open by the gate
+    wait_for(lambda: tts.calls == [OTHER, SENTENCE])
+    asker = threading.Thread(target=proto.handle_speak_synth, args=(synth(OTHER),), daemon=True)
+    asker.start()
+    asker.join(2)
+    answered = not asker.is_alive()
+    tts.gate.set()
+    asker.join(10)
+    assert answered, "cached audio waited for the engine"
+    assert len(client.sent) == 2
+    assert tts.calls == [OTHER, SENTENCE]
+
+
+def test_a_cached_sentence_whose_file_is_gone_waits_for_the_engine(cache_dir: str) -> None:
+    tts = CountingTTS(cache_dir)
+    client = Client()
+    proto = make_protocol(tts, client)
+    proto.handle_speak_synth(synth(OTHER))
+    os.remove(proto.get_tts(synth(OTHER)))  # evicted from disk
+    tts.gate.clear()
+    proto.agent_protocol.bus.emit(speak())
+    wait_for(lambda: tts.calls == [OTHER, SENTENCE])
+    asker = threading.Thread(target=proto.handle_speak_synth, args=(synth(OTHER),), daemon=True)
+    asker.start()
+    time.sleep(0.2)
+    assert tts.calls == [OTHER, SENTENCE], "a second call entered the engine"
+    tts.gate.set()
+    asker.join(10)
+    assert tts.calls == [OTHER, SENTENCE, OTHER]
+    assert len(client.sent) == 2
