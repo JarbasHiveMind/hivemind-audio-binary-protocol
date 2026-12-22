@@ -145,6 +145,14 @@ OVOS skill → speak:synth → dialog transformers → TTS synth
 `speak:synth` returns a binary `HiveMindBinaryPayloadType.TTS_AUDIO` frame
 with metadata: `{"lang": ..., "file_name": ..., "utterance": ...}`.
 
+With `tts_prefetch: true`, a sentence is synthesised on a worker thread when
+the server forwards `speak`. The TTS engine runs one synthesis at a time, and a
+request goes before every prefetch that has not started. A sentence in the TTS
+cache is sent at once. A request for a sentence that is not cached waits for a
+synthesis that already runs. This is a known limit: the thread that handles
+`speak:synth` delivers every bus message, so during this wait no satellite gets
+a bus message.
+
 `speak:b64_audio` returns a BUS message with `{"audio": "<base64>", ...}`.
 
 ## Base64 STT (b64 audio)

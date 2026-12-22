@@ -1,7 +1,7 @@
 """TTS prefetch for ``speak:synth`` (config ``tts_prefetch``).
 
-A satellite asks for each reply sentence's audio with ``speak:synth``, one network round trip after the hub forwarded
-the sentence. ``TTSHandler`` synthesises the sentence as soon as the hub forwards it, on one worker thread, and the
+A satellite asks for each reply sentence's audio with ``speak:synth``, one network round trip after the server forwarded
+the sentence. ``TTSHandler`` synthesises the sentence as soon as the server forwards it, on one worker thread, and the
 later ``speak:synth`` joins that synthesis instead of starting its own. ``AudioBinaryProtocol`` only delegates to it.
 Nothing is prefetched while dialog transformers are loaded, or with the TTS cache off.
 """
@@ -165,7 +165,7 @@ class TTSHandler:
                 self.engine.notify_all()
 
     def prefetch(self, message: Message) -> None:
-        """Queue a reply sentence's synthesis as the hub forwards it, when a
+        """Queue a reply sentence's synthesis as the server forwards it, when a
         client it goes to may ask for the audio with ``speak:synth``.
 
         The client's later ``speak:synth`` then joins it (``get_tts``)

@@ -1,4 +1,4 @@
-"""TTS prefetch: a reply sentence is synthesised when the hub forwards
+"""TTS prefetch: a reply sentence is synthesised when the server forwards
 ``speak``, and the client's ``speak:synth`` joins that synthesis.
 
 The TTS is a real ``ovos_plugin_manager`` TTS template whose ``get_tts``

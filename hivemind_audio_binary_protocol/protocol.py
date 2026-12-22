@@ -440,7 +440,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         return self.tts_handler.get_tts(message)
 
     def handle_speak_prefetch(self, message: Message) -> None:
-        """Queue a reply sentence's synthesis as the hub forwards it (``TTSHandler.prefetch``).
+        """Queue a reply sentence's synthesis as the server forwards it (``TTSHandler.prefetch``).
 
         Args:
             message: A ``speak`` or ``ovos.utterance.speak`` from the agent.
