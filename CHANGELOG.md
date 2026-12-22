@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.3.0a1](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/tree/2.3.0a1) (2026-12-22)
+
+[Full Changelog](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/compare/2.2.3a2...2.3.0a1)
+
+**Merged pull requests:**
+
+- feat: TTS prefetch and binary STT off the transport thread, by goldyfruit [\#79](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/pull/79) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [2.2.3a2](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/tree/2.2.3a2) (2026-11-13)
 
 [Full Changelog](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/compare/2.2.3a1...2.2.3a2)
