@@ -99,7 +99,7 @@ The plugin's config block mirrors the OVOS plugin config convention. Each sub-pl
 | `metadata_transformers` | List of OVOS metadata transformer plugin names. |
 | `audio_transformers` | List of OVOS audio transformer plugin names applied to raw audio before STT. |
 | `tts_transformers` | List of OVOS tts transformer plugin names applied to synthesized audio after TTS. |
-| `tts_prefetch` | `false` by default. When `true`, a reply sentence (`speak`) is synthesised as soon as the hub forwards it to a client allowed `speak:synth`; that client's `speak:synth` then joins the running synthesis instead of starting it one round trip later. |
+| `tts_prefetch` | `false` by default. When `true`, a reply sentence (`speak`) is synthesised as soon as the hub forwards it to a client allowed `speak:synth`; that client's `speak:synth` then joins the running synthesis instead of starting it one round trip later. Nothing is prefetched while dialog transformers are loaded, because they would delay every `speak`. |
 
 If the config block is omitted, the plugin falls back to reading `mycroft.conf`
 (the standard OVOS configuration file) to select plugins.

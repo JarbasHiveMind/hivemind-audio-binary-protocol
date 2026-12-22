@@ -177,3 +177,30 @@ def test_prefetch_is_off_unless_switched_on(cache_dir: str) -> None:
     proto.handle_speak_synth(synth())  # still answered, as on dev
     assert tts.calls == [SENTENCE]
     assert len(client.sent) == 1
+
+
+class SlowDialogTransformer:
+    """A rewriter that takes as long as a call to a language model."""
+    name = "slow-rewriter"
+    priority = 50
+
+    def __init__(self) -> None:
+        self.calls: List[str] = []
+
+    def transform(self, dialog: str, context: Optional[dict] = None) -> Tuple[str, dict]:
+        self.calls.append(dialog)
+        time.sleep(0.5)
+        return dialog + " Voilà.", context or {}
+
+
+def test_no_prefetch_while_a_dialog_transformer_is_loaded(cache_dir: str) -> None:
+    tts = CountingTTS(cache_dir)
+    proto = make_protocol(tts, Client())
+    rewriter = SlowDialogTransformer()
+    proto.dialog_transformers.loaded_plugins[rewriter.name] = rewriter
+    start = time.monotonic()
+    proto.agent_protocol.bus.emit(speak())
+    assert time.monotonic() - start < 0.25, "the speak handler waited for the transformer"
+    proto.handle_speak_synth(synth())
+    assert rewriter.calls == [SENTENCE]
+    assert tts.calls == [SENTENCE + " Voilà."]

@@ -3,13 +3,13 @@
 A satellite asks for each reply sentence's audio with ``speak:synth``, one network round trip after the hub forwarded
 the sentence. ``TTSHandler`` synthesises the sentence as soon as the hub forwards it, on one worker thread, and the
 later ``speak:synth`` joins that synthesis instead of starting its own. ``AudioBinaryProtocol`` only delegates to it.
+Nothing is prefetched while dialog transformers are loaded.
 """
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Dict, Optional, Tuple
 
 from ovos_bus_client.message import Message
-from ovos_bus_client.util import get_message_lang
 from ovos_plugin_manager.utils.tts_cache import hash_sentence
 from ovos_utils.log import LOG
 
@@ -19,10 +19,7 @@ class TTSHost:
 
     plugins: Any  # ``.tts`` is the TTS plugin
     hm_protocol: Any  # ``.clients`` maps a peer to its connection
-
-    def transform_dialogs(self, utterance: str, lang: str) -> Tuple[str, Dict]:
-        """Run the dialog transformers over a sentence."""
-        raise NotImplementedError
+    dialog_transformers: Any  # ``.plugins`` lists the loaded dialog transformers
 
     def transform_tts_audio(self, wav: str) -> str:
         """Run the TTS transformers over a synthesised file (on a copy)."""
@@ -79,7 +76,7 @@ class TTSHandler:
         running for the same sentence and voice. One runs at a time.
 
         Args:
-            utterance: The sentence, after dialog transformers.
+            utterance: The sentence.
             ctxt: The TTS plugin's context (voice, language).
         """
         key = self.get_cache_key(utterance, ctxt)
@@ -105,6 +102,10 @@ class TTSHandler:
         Args:
             message: A ``speak`` or ``ovos.utterance.speak`` from the agent.
         """
+        # this runs on the thread that delivers every ``speak``, which a dialog
+        # transformer would hold for as long as it takes
+        if self.host.dialog_transformers.plugins:
+            return
         utterance = message.data.get("utterance")
         clients = getattr(self.host.hm_protocol, "clients", None) or {}
         peers = message.context.get("destination") or []
@@ -115,5 +116,4 @@ class TTSHandler:
             return
         # the request the client will send: same session, so the same voice
         synth = Message("speak:synth", {"utterance": utterance}, message.context)
-        utterance, _ = self.host.transform_dialogs(utterance, get_message_lang(synth))
         self.synth_ahead(utterance, self.host.plugins.tts._get_ctxt({"message": synth}))

@@ -19,9 +19,7 @@ class Host:
         self.plugins = SimpleNamespace(tts=tts)
         self.hm_protocol = SimpleNamespace(clients={PEER: client})
         self.transformed: list = []
-
-    def transform_dialogs(self, utterance: str, lang: str) -> Tuple[str, Dict[str, Any]]:
-        return utterance, {}
+        self.dialog_transformers = SimpleNamespace(plugins=[])
 
     def transform_tts_audio(self, wav: str) -> str:
         self.transformed.append(wav)
