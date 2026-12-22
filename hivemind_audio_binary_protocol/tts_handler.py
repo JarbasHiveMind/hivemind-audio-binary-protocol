@@ -3,7 +3,7 @@
 A satellite asks for each reply sentence's audio with ``speak:synth``, one network round trip after the hub forwarded
 the sentence. ``TTSHandler`` synthesises the sentence as soon as the hub forwards it, on one worker thread, and the
 later ``speak:synth`` joins that synthesis instead of starting its own. ``AudioBinaryProtocol`` only delegates to it.
-Nothing is prefetched while dialog transformers are loaded.
+Nothing is prefetched while dialog transformers are loaded, or with the TTS cache off.
 """
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -105,6 +105,9 @@ class TTSHandler:
         # this runs on the thread that delivers every ``speak``, which a dialog
         # transformer would hold for as long as it takes
         if self.host.dialog_transformers.plugins:
+            return
+        # without the TTS cache a finished synthesis can not be reused
+        if not self.host.plugins.tts.enable_cache:
             return
         utterance = message.data.get("utterance")
         clients = getattr(self.host.hm_protocol, "clients", None) or {}

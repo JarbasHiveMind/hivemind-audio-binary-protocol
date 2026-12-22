@@ -231,3 +231,15 @@ def test_prefetch_when_destination_is_one_peer_string(cache_dir: str) -> None:
     reply.context["destination"] = PEER  # the form Message.reply produces
     proto.agent_protocol.bus.emit(reply)
     wait_for(lambda: tts.calls == [SENTENCE])
+
+
+def test_no_prefetch_with_the_tts_cache_off(cache_dir: str) -> None:
+    tts = CountingTTS(cache_dir)
+    tts.enable_cache = False
+    client = Client()
+    proto = make_protocol(tts, client)
+    proto.agent_protocol.bus.emit(speak())
+    time.sleep(0.2)  # a prefetch would have finished
+    proto.handle_speak_synth(synth())
+    assert tts.calls == [SENTENCE]
+    assert len(client.sent) == 1
