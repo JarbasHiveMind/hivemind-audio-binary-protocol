@@ -103,6 +103,8 @@ for it (see below).
 
 One thread runs the transcriptions one at a time, in the order the frames
 arrived, so a client gets its transcriptions in the order it sent its audio.
+A refused audio format is the exception: the transport thread answers it at
+once, so the refusal can arrive before the answers to requests that still wait.
 When `STT_MAX_PENDING` (8) requests already wait, the transport thread blocks
 on the next one until the STT thread takes one, so a peer can not queue
 unbounded audio. An STT failure is answered rather than raised (raising made
