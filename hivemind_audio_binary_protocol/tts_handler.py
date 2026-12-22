@@ -27,7 +27,11 @@ class TTSHost:
 
 
 class TTSHandler:
-    """Synthesises reply sentences ahead of their ``speak:synth``, one at a time, one per sentence and voice."""
+    """Synthesises reply sentences ahead of their ``speak:synth``, one per sentence and voice.
+
+    The engine runs one synthesis at a time, because a TTS plugin does not have
+    to be thread-safe. A request goes before every prefetch that has not started.
+    """
 
     def __init__(self, host: TTSHost) -> None:
         """
@@ -41,6 +45,10 @@ class TTSHandler:
         #: The peers each of ``synths`` is for.
         self.peers: Dict[Tuple[str, str], Set[str]] = {}
         self.lock = threading.Lock()
+        #: Guards ``busy`` (a call is in the engine) and ``asking`` (requests waiting for it).
+        self.engine = threading.Condition()
+        self.busy = False
+        self.asking = 0
 
     @staticmethod
     def get_cache_key(utterance: str, ctxt: Any) -> Tuple[str, str]:
@@ -62,8 +70,8 @@ class TTSHandler:
         wav = None
         with self.lock:
             ahead = self.synths.get(self.get_cache_key(utterance, ctxt))
-        # a prefetch still queued is cancelled and done here instead; one
-        # already running is the same work, so wait for it
+        # a prefetch still queued is cancelled and done here instead; one the
+        # worker has taken is the same work, so wait for it
         if ahead is not None and not ahead.cancel():
             try:
                 made = ahead.result()
@@ -71,7 +79,7 @@ class TTSHandler:
             except Exception as e:
                 LOG.warning(f"prefetched TTS failed ({e!r}), synthesising again")
         if wav is None:
-            wav, _ = tts.synth(utterance, ctxt)
+            wav, _ = self._synth(utterance, ctxt)
         return self.host.transform_tts_audio(str(wav))
 
     def synth_ahead(self, utterance: str, ctxt: Any, peers: Iterable[str]) -> None:
@@ -90,7 +98,7 @@ class TTSHandler:
                 self.peers[key].update(peers)
                 return
             self.peers[key] = set(peers)
-            future = self.synths[key] = self.pool.submit(self._synth_for_peers, key, utterance, ctxt)
+            future = self.synths[key] = self.pool.submit(self._synth, utterance, ctxt, key)
 
         def forget(done: Future) -> None:
             with self.lock:
@@ -100,14 +108,37 @@ class TTSHandler:
 
         future.add_done_callback(forget)
 
-    def _synth_for_peers(self, key: Tuple[str, str], utterance: str, ctxt: Any) -> Optional[tuple]:
-        """The worker's job: synthesise, unless nobody it was for is still connected."""
-        clients = self.host.hm_protocol.clients
-        with self.lock:
-            wanted = any(peer in clients for peer in self.peers.get(key, ()))
-        if not wanted:
-            return None
-        return self.host.plugins.tts.synth(utterance, ctxt)
+    def _synth(self, utterance: str, ctxt: Any, ahead: Optional[Tuple[str, str]] = None) -> Optional[tuple]:
+        """Call the engine when no other call is in it.
+
+        Args:
+            utterance: The sentence.
+            ctxt: The TTS plugin's context.
+            ahead: The key of a prefetch, which lets every waiting request go
+                first and is skipped when its peers have disconnected. None for
+                a request.
+
+        Returns:
+            What the plugin's ``synth`` returns, or None for a skipped prefetch.
+        """
+        with self.engine:
+            if ahead is None:
+                self.asking += 1
+            self.engine.wait_for(lambda: not self.busy and not (ahead and self.asking))
+            if ahead is None:
+                self.asking -= 1
+            self.busy = True
+        try:
+            if ahead:
+                clients = self.host.hm_protocol.clients
+                with self.lock:
+                    if not any(peer in clients for peer in self.peers[ahead]):
+                        return None
+            return self.host.plugins.tts.synth(utterance, ctxt)
+        finally:
+            with self.engine:
+                self.busy = False
+                self.engine.notify_all()
 
     def prefetch(self, message: Message) -> None:
         """Queue a reply sentence's synthesis as the hub forwards it, when a

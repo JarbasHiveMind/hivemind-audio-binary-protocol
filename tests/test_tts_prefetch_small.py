@@ -22,6 +22,7 @@ from hivemind_audio_binary_protocol.protocol import AudioBinaryProtocol, PluginO
 PEER = "Thalovant Mini AB12::mini-session"
 SENTENCE = "Il est trois heures dix, Zoé Bérubé."
 OTHER = "Il fera beau à Saint-Zoé-des-Neiges."
+THIRD = "La porte du garage est fermée."
 
 
 class CountingTTS(TTS):
@@ -138,25 +139,24 @@ def test_failed_synthesis_falls_back_to_a_direct_call(cache_dir: str) -> None:
     assert len(client.sent) == 1
 
 
-def test_a_request_never_waits_behind_another_sentences_prefetch(cache_dir: str) -> None:
+def test_a_request_goes_before_a_queued_prefetch_and_never_beside_a_running_one(cache_dir: str) -> None:
     tts = CountingTTS(cache_dir)
     tts.gate.clear()
     client = Client()
     proto = make_protocol(tts, client)
     proto.agent_protocol.bus.emit(speak())  # runs, held open by the gate
     wait_for(lambda: tts.calls == [SENTENCE])
-    proto.agent_protocol.bus.emit(speak(OTHER))  # queued behind it
+    proto.agent_protocol.bus.emit(speak(THIRD))  # queued behind it
     wait_for(lambda: len(proto.tts_handler.synths) == 2)
     asker = threading.Thread(target=proto.handle_speak_synth, args=(synth(OTHER),))
     asker.start()
-    # the queued prefetch is cancelled and the request synthesises at once
-    wait_for(lambda: tts.calls == [SENTENCE, OTHER])
-    assert len(proto.tts_handler.synths) == 1
+    time.sleep(0.2)
+    assert tts.calls == [SENTENCE], "a second call entered the engine"
     tts.gate.set()
     asker.join(10)
     assert len(client.sent) == 1
     wait_for(lambda: not proto.tts_handler.synths)
-    assert tts.calls == [SENTENCE, OTHER]  # the cancelled prefetch never ran
+    assert tts.calls == [SENTENCE, OTHER, THIRD]
 
 
 def test_no_prefetch_for_a_client_not_allowed_speak_synth(cache_dir: str) -> None:
@@ -213,7 +213,9 @@ def test_a_second_speak_keeps_the_running_prefetch(cache_dir: str) -> None:
     proto = make_protocol(tts, client)
     proto.agent_protocol.bus.emit(speak())
     wait_for(lambda: tts.calls)
+    running = dict(proto.tts_handler.synths)
     proto.agent_protocol.bus.emit(speak())
+    assert proto.tts_handler.synths == running, "the second speak replaced the running synthesis"
     asker = threading.Thread(target=proto.handle_speak_synth, args=(synth(),))
     asker.start()
     time.sleep(0.2)

@@ -1,5 +1,6 @@
 """``TTSHandler`` used on its own, with a small host, and through the protocol's delegates."""
 import threading
+import time
 from types import SimpleNamespace
 
 
@@ -71,7 +72,9 @@ def test_queued_prefetch_is_cancelled_and_done_by_the_asker(cache_dir: str) -> N
     answered = []
     asker = threading.Thread(target=lambda: answered.append(handler.get_tts(synth(OTHER))))
     asker.start()
-    wait_for(lambda: len(tts.calls) == 2)  # the asker ran it itself, not after the first
+    wait_for(lambda: len(handler.synths) == 1)  # the queued prefetch is cancelled
+    time.sleep(0.1)
+    assert tts.calls == [SENTENCE]  # the asker waits for the engine
     tts.gate.set()
     asker.join(10)
     assert answered and tts.calls == [SENTENCE, OTHER]
