@@ -88,6 +88,31 @@ This mode does **not** trigger the WakeWord pipeline and does **not** inject an
 utterance into the bus. Use it when the satellite only needs a transcription without
 triggering skills.
 
+### STT thread
+
+`hivemind-core` calls the binary handlers on its transport thread, the one
+that reads and writes every connection of the server. Both one-shot handlers
+check the stated format there. The transcription itself runs on the plugin's
+STT thread (`SerialWorker` of `ASRHandler` in `asr_handler.py`, started by
+`_stt_worker()` on first use).
+
+For a transcription request the transport does not wait. It goes on serving the
+other connections while the STT runs: their messages are read and the audio
+sent to them is written. A handle request is different, and the transport waits
+for it (see below).
+
+One thread runs the transcriptions one at a time, in the order the frames
+arrived, so a client gets its transcriptions in the order it sent its audio.
+A refused audio format is the exception: the transport thread answers it at
+once, so the refusal can arrive before the answers to requests that still wait.
+When `STT_MAX_PENDING` (8) requests already wait, the transport thread blocks
+on the next one until the STT thread takes one, so a peer can not queue
+unbounded audio. An STT failure is answered rather than raised (raising made
+`hivemind-core` close the connection with 1011): a transcription request gets
+`recognizer_loop:transcribe.response` with `"transcriptions": []` and
+`"error": "stt_failed"`, a handle request gets
+`recognizer_loop:speech.recognition.unknown` with `"error": "stt_failed"`.
+
 ## STT handle request (one-shot + bus injection)
 
 Like transcription, but after STT the plugin:
@@ -98,6 +123,12 @@ Like transcription, but after STT the plugin:
    `hm_protocol.handle_inject_agent_msg()`.
 
 OVOS skills and the intent pipeline handle the utterance from there.
+
+The transport thread waits until the utterance is on the agent bus. Messages
+from one peer must reach the bus in the order received (HIVEMIND-BRIDGE-1 §6),
+so a stop that the peer sends after its audio can not arrive before the speech.
+The other connections are not served during this time, which includes the
+transcriptions that are already queued.
 
 ## TTS flow
 
@@ -113,6 +144,14 @@ OVOS skill → speak:synth → dialog transformers → TTS synth
 
 `speak:synth` returns a binary `HiveMindBinaryPayloadType.TTS_AUDIO` frame
 with metadata: `{"lang": ..., "file_name": ..., "utterance": ...}`.
+
+With `tts_prefetch: true`, a sentence is synthesised on a worker thread when
+the server forwards `speak`. The TTS engine runs one synthesis at a time, and a
+request goes before every prefetch that has not started. A sentence in the TTS
+cache is sent at once. A request for a sentence that is not cached waits for a
+synthesis that already runs. This is a known limit: the thread that handles
+`speak:synth` delivers every bus message, so during this wait no satellite gets
+a bus message.
 
 `speak:b64_audio` returns a BUS message with `{"audio": "<base64>", ...}`.
 
