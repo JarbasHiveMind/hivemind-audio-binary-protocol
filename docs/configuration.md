@@ -42,7 +42,7 @@ The plugin is configured under the `binary_protocol` key in
 | `metadata_transformers` | List of OVOS metadata transformer plugin names. |
 | `audio_transformers` | List of OVOS audio transformer plugin names applied before STT (an `AudioLanguageDetector` in the chain resolves a missing language). |
 | `tts_transformers` | List of OVOS tts transformer plugin names applied to synthesized audio (on a temp copy — the TTS cache is never mutated). |
-| `tts_prefetch` | `false` by default. When `true`, a reply sentence (`speak`) is synthesised as soon as the hub forwards it to a client allowed `speak:synth`; that client's `speak:synth` then joins the running synthesis instead of starting it one round trip later. Nothing is prefetched while dialog transformers are loaded, because they would delay every `speak`. |
+| `tts_prefetch` | `false` by default. When `true`, a reply sentence (`speak`) is synthesised as soon as the server forwards it to a client allowed `speak:synth`; that client's `speak:synth` then joins the running synthesis instead of starting it one round trip later. Nothing is prefetched while dialog transformers are loaded, because they would delay every `speak`. |
 
 Per-plugin settings come from the deployer configuration (mycroft.conf)
 section of the same name; the lists here select which plugins are enabled.
