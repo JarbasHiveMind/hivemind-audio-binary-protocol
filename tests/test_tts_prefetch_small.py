@@ -243,3 +243,23 @@ def test_no_prefetch_with_the_tts_cache_off(cache_dir: str) -> None:
     proto.handle_speak_synth(synth())
     assert tts.calls == [SENTENCE]
     assert len(client.sent) == 1
+
+
+@pytest.mark.parametrize("second_listener", [False, True])
+def test_a_queued_prefetch_runs_only_while_somebody_can_still_ask(cache_dir: str, second_listener: bool) -> None:
+    tts = CountingTTS(cache_dir)
+    tts.gate.clear()
+    client, other = Client(), Client()
+    proto = make_protocol(tts, client)
+    proto.hm_protocol.clients["other::1"] = other
+    proto.agent_protocol.bus.emit(speak())  # runs, held open by the gate
+    wait_for(lambda: tts.calls)
+    proto.agent_protocol.bus.emit(speak(OTHER))  # queued behind it
+    if second_listener:
+        reply = speak(OTHER)
+        reply.context["destination"] = "other::1"
+        proto.agent_protocol.bus.emit(reply)
+    del proto.hm_protocol.clients[PEER]  # disconnected
+    tts.gate.set()
+    wait_for(lambda: not proto.tts_handler.synths)
+    assert tts.calls == ([SENTENCE, OTHER] if second_listener else [SENTENCE])

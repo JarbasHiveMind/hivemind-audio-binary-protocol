@@ -7,7 +7,7 @@ Nothing is prefetched while dialog transformers are loaded, or with the TTS cach
 """
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Iterable, Optional, Set, Tuple
 
 from ovos_bus_client.message import Message
 from ovos_plugin_manager.utils.tts_cache import hash_sentence
@@ -38,6 +38,8 @@ class TTSHandler:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
         #: The syntheses queued or running ahead, by ``get_cache_key()``.
         self.synths: Dict[Tuple[str, str], Future] = {}
+        #: The peers each of ``synths`` is for.
+        self.peers: Dict[Tuple[str, str], Set[str]] = {}
         self.lock = threading.Lock()
 
     @staticmethod
@@ -64,33 +66,48 @@ class TTSHandler:
         # already running is the same work, so wait for it
         if ahead is not None and not ahead.cancel():
             try:
-                wav, _ = ahead.result()
+                made = ahead.result()
+                wav = made[0] if made else None
             except Exception as e:
                 LOG.warning(f"prefetched TTS failed ({e!r}), synthesising again")
         if wav is None:
             wav, _ = tts.synth(utterance, ctxt)
         return self.host.transform_tts_audio(str(wav))
 
-    def synth_ahead(self, utterance: str, ctxt: Any) -> None:
+    def synth_ahead(self, utterance: str, ctxt: Any, peers: Iterable[str]) -> None:
         """Queue the synthesis of ``utterance`` unless one is already queued or
         running for the same sentence and voice. One runs at a time.
 
         Args:
             utterance: The sentence.
             ctxt: The TTS plugin's context (voice, language).
+            peers: Who may ask for the audio. A synthesis still queued when all
+                of them have disconnected is not run.
         """
         key = self.get_cache_key(utterance, ctxt)
         with self.lock:
             if key in self.synths:
+                self.peers[key].update(peers)
                 return
-            future = self.synths[key] = self.pool.submit(self.host.plugins.tts.synth, utterance, ctxt)
+            self.peers[key] = set(peers)
+            future = self.synths[key] = self.pool.submit(self._synth_for_peers, key, utterance, ctxt)
 
         def forget(done: Future) -> None:
             with self.lock:
                 if self.synths.get(key) is done:
                     del self.synths[key]
+                    del self.peers[key]
 
         future.add_done_callback(forget)
+
+    def _synth_for_peers(self, key: Tuple[str, str], utterance: str, ctxt: Any) -> Optional[tuple]:
+        """The worker's job: synthesise, unless nobody it was for is still connected."""
+        clients = self.host.hm_protocol.clients
+        with self.lock:
+            wanted = any(peer in clients for peer in self.peers.get(key, ()))
+        if not wanted:
+            return None
+        return self.host.plugins.tts.synth(utterance, ctxt)
 
     def prefetch(self, message: Message) -> None:
         """Queue a reply sentence's synthesis as the hub forwards it, when a
@@ -114,9 +131,10 @@ class TTSHandler:
         peers = message.context.get("destination") or []
         if isinstance(peers, str):
             peers = [peers]
-        if not utterance or not any("speak:synth" in getattr(clients.get(p), "allowed_types", ())
-                                    for p in peers if isinstance(p, str)):
+        peers = [p for p in peers
+                 if isinstance(p, str) and "speak:synth" in getattr(clients.get(p), "allowed_types", ())]
+        if not utterance or not peers:
             return
         # the request the client will send: same session, so the same voice
         synth = Message("speak:synth", {"utterance": utterance}, message.context)
-        self.synth_ahead(utterance, self.host.plugins.tts._get_ctxt({"message": synth}))
+        self.synth_ahead(utterance, self.host.plugins.tts._get_ctxt({"message": synth}), peers)
