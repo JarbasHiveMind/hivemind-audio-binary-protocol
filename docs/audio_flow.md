@@ -91,21 +91,24 @@ triggering skills.
 ### STT thread
 
 `hivemind-core` calls the binary handlers on its transport thread, the one
-that reads and writes every connection of the hub. Both one-shot handlers only
-check the stated format there; the transcription itself runs on the plugin's
+that reads and writes every connection of the server. Both one-shot handlers
+check the stated format there. The transcription itself runs on the plugin's
 STT thread (`SerialWorker` of `ASRHandler` in `asr_handler.py`, started by
-`_stt_worker()` on first use). The
-transport goes on serving the other connections while the STT runs: their
-messages are read and the audio sent to them is written.
+`_stt_worker()` on first use).
+
+For a transcription request the transport does not wait. It goes on serving the
+other connections while the STT runs: their messages are read and the audio
+sent to them is written. A handle request is different, and the transport waits
+for it (see below).
 
 One thread runs the transcriptions one at a time, in the order the frames
-arrived, as the transport thread did, so a client gets its replies in the
-order it sent its audio. When `STT_MAX_PENDING` (8) requests already wait, the
-transport thread blocks on the next one until the STT thread takes one, so a
-peer can not queue unbounded audio. An STT failure is answered rather than
-raised (raising made `hivemind-core` close the connection with 1011): a
-transcription request gets `recognizer_loop:transcribe.response` with
-`"transcriptions": []` and `"error": "stt_failed"`, a handle request gets
+arrived, so a client gets its transcriptions in the order it sent its audio.
+When `STT_MAX_PENDING` (8) requests already wait, the transport thread blocks
+on the next one until the STT thread takes one, so a peer can not queue
+unbounded audio. An STT failure is answered rather than raised (raising made
+`hivemind-core` close the connection with 1011): a transcription request gets
+`recognizer_loop:transcribe.response` with `"transcriptions": []` and
+`"error": "stt_failed"`, a handle request gets
 `recognizer_loop:speech.recognition.unknown` with `"error": "stt_failed"`.
 
 ## STT handle request (one-shot + bus injection)
@@ -118,6 +121,12 @@ Like transcription, but after STT the plugin:
    `hm_protocol.handle_inject_agent_msg()`.
 
 OVOS skills and the intent pipeline handle the utterance from there.
+
+The transport thread waits until the utterance is on the agent bus. Messages
+from one peer must reach the bus in the order received (HIVEMIND-BRIDGE-1 §6),
+so a stop that the peer sends after its audio can not arrive before the speech.
+The other connections are not served during this time, which includes the
+transcriptions that are already queued.
 
 ## TTS flow
 

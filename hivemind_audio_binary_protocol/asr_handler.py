@@ -2,8 +2,11 @@
 
 hivemind-core calls ``handle_binary_message`` on the thread that reads a
 connection. ``ASRHandler`` checks the stated audio format there and hands the
-transcription to one worker thread, so the transport keeps serving every
-connection while the STT runs. ``AudioBinaryProtocol`` only delegates to it.
+transcription to one worker thread. For a transcription request the transport
+goes on serving every connection while the STT runs. A handle request makes the
+transport wait, so its utterance reaches the agent bus before anything the peer
+sent after it (HIVEMIND-BRIDGE-1 §6). ``AudioBinaryProtocol`` only delegates to
+it.
 """
 import threading
 from queue import Queue
@@ -27,11 +30,10 @@ class SerialWorker:
     thread of its own.
 
     Binary STT requests are handed here by the transport thread that decoded
-    them (hivemind-core calls ``handle_binary_message`` on it), so the
-    transport goes back to reading and writing every connection while the
-    STT runs. One thread keeps the STT plugin's calls as serial as they were
-    on the transport thread, and keeps a client's transcriptions in the
-    order it sent its audio.
+    them (hivemind-core calls ``handle_binary_message`` on it). One thread
+    keeps the STT plugin's calls serial, and keeps a client's transcriptions
+    in the order it sent its audio. The thread outlives any job, because a
+    caller can be waiting for it.
     """
 
     def __init__(self, name: str, max_pending: int = STT_MAX_PENDING) -> None:
@@ -40,13 +42,19 @@ class SerialWorker:
             name: The worker thread's name.
             max_pending: Jobs that may wait; ``submit`` blocks beyond that.
         """
-        self._jobs: "Queue[Callable[[], None]]" = Queue(maxsize=max_pending)
+        self._jobs: "Queue[Tuple[Callable[[], None], threading.Event]]" = Queue(maxsize=max_pending)
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
         self._thread.start()
 
-    def submit(self, job: Callable[[], None]) -> None:
-        """Queue ``job``; blocks while ``max_pending`` jobs already wait."""
-        self._jobs.put(job)
+    def submit(self, job: Callable[[], None]) -> threading.Event:
+        """Queue ``job``; blocks while ``max_pending`` jobs already wait.
+
+        Returns:
+            threading.Event: Set when the job has run, whether or not it failed.
+        """
+        done = threading.Event()
+        self._jobs.put((job, done))
+        return done
 
     def join(self) -> None:
         """Wait until every job given so far has run."""
@@ -54,12 +62,13 @@ class SerialWorker:
 
     def _run(self) -> None:
         while True:
-            job = self._jobs.get()
+            job, done = self._jobs.get()
             try:
                 job()
-            except Exception as e:  # a job reports its own failure
-                LOG.exception(f"binary STT job failed: {e}")
+            except BaseException as e:  # SystemExit from a plugin would end the thread
+                LOG.exception(f"binary STT job failed: {e!r}")
             finally:
+                done.set()
                 self._jobs.task_done()
 
 
@@ -114,7 +123,7 @@ class ASRHandler:
         return worker
 
     def run(self, job: Callable[[], None], on_error: Callable[[], None],
-            client: HiveMindClientConnection) -> None:
+            client: HiveMindClientConnection) -> threading.Event:
         """Run ``job`` on the STT thread; on an exception, log it and run
         ``on_error`` to tell the peer, instead of failing its connection.
 
@@ -122,6 +131,9 @@ class ASRHandler:
             job: Transcribes and replies.
             on_error: Tells the peer nothing was transcribed.
             client: The requesting connection, for the log.
+
+        Returns:
+            threading.Event: Set when the job has run.
         """
         def guarded() -> None:
             try:
@@ -133,7 +145,7 @@ class ASRHandler:
                 except Exception as e2:
                     LOG.error(f"could not tell {client.peer} its STT failed: {e2}")
 
-        self.worker.submit(guarded)
+        return self.worker.submit(guarded)
 
     def handle_transcribe_request(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
                                   client: HiveMindClientConnection) -> None:
@@ -191,9 +203,11 @@ class ASRHandler:
         """
         Handle STT utterance transcription and injection into the message bus.
 
-        Called on the transport thread, which only checks the stated format
-        here: the transcription runs on the STT thread (``run``). An STT
-        failure is answered like an empty transcription, with
+        Called on the transport thread, which waits here while the STT thread
+        (``run``) transcribes and injects. The peer's next message is read only
+        after the utterance is on the agent bus, so a stop can not overtake the
+        speech sent before it (HIVEMIND-BRIDGE-1 §6). An STT failure is
+        answered like an empty transcription, with
         ``recognizer_loop:speech.recognition.unknown``.
 
         Args:
@@ -212,7 +226,7 @@ class ASRHandler:
             client.send(HiveMessage(HiveMessageType.BUS, payload=m))
 
         self.run(lambda: self._transcribe_and_handle(bin_data, sample_rate, sample_width, lang, client),
-                 failed, client)
+                 failed, client).wait()
 
     def _transcribe_and_handle(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
                                client: HiveMindClientConnection) -> None:

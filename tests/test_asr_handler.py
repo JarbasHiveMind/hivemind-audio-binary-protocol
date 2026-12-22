@@ -40,6 +40,18 @@ def test_serial_worker_runs_jobs_in_order_and_survives_a_failing_job() -> None:
     assert ran == [1, 2]
 
 
+def test_a_job_that_exits_releases_its_waiter_and_leaves_the_worker_running() -> None:
+    worker = SerialWorker("test-worker")
+    ran: list = []
+
+    def leave() -> None:
+        raise SystemExit("a plugin called sys.exit")
+
+    assert worker.submit(leave).wait(5)
+    assert worker.submit(lambda: ran.append(1)).wait(5)
+    assert ran == [1]
+
+
 def test_handler_transcribes_and_replies_off_the_calling_thread() -> None:
     stt = HeldSTT()
     stt.gate.clear()

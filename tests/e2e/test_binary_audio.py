@@ -115,6 +115,30 @@ class TestRawAudioStreaming:
 
 class TestBinarySTT:
 
+    def test_stt_handle_utterance_reaches_the_bus_before_the_next_message(self, audio_topology):
+        """HIVEMIND-BRIDGE-1 §6: one peer's messages reach the agent bus in
+        the order received, also when the STT takes a long time."""
+        _, master, satellite, protocol, stt = audio_topology
+
+        def slow(audio, lang=None):
+            time.sleep(0.3)
+            return [("spoken first", 0.99)]
+
+        stt.transcribe = slow
+        arrived = []
+        master.agent_protocol.bus.on("recognizer_loop:utterance",
+                                     lambda m: arrived.append(m.data["utterances"][0]))
+
+        satellite.send(HiveMessage(
+            HiveMessageType.BINARY, payload=make_pcm_bytes(2000),
+            bin_type=HiveMindBinaryPayloadType.STT_AUDIO_HANDLE,
+            metadata={"sample_rate": 16000, "sample_width": 2, "lang": "en-us"},
+        ))
+        satellite.send(Message("recognizer_loop:utterance", {"utterances": ["typed second"]}))
+        protocol._stt_worker().join()
+
+        assert arrived == ["spoken first", "typed second"]
+
     def test_stt_transcribe_decodes_payload(self, audio_topology):
         """STT_AUDIO_TRANSCRIBE: the PCM samples are handed to STT verbatim."""
         _, master, satellite, protocol, stt = audio_topology

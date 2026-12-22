@@ -1,12 +1,10 @@
-"""Binary STT runs off the transport thread.
+"""Binary STT and the transport thread.
 
-hivemind-core calls ``handle_binary_message`` on the transport thread (the
-websocket server's IO loop), and that thread reads and writes every
-connection of the hub. When the STT of one client's question ran on it, every
-other connection stalled for as long as the STT took: their messages were not
-read and the audio sent to them was not written. The plugin now only checks
-the stated format on that thread and hands the transcription to its own STT
-thread, which keeps the STT calls serial and a client's replies in order.
+hivemind-core calls ``handle_binary_message`` on the transport thread, which
+reads and writes every connection of the server. A transcription request is
+handed to the STT thread and the transport goes on. A handle request makes the
+transport wait, so the utterance reaches the agent bus before anything the peer
+sent after it (HIVEMIND-BRIDGE-1 §6).
 """
 import threading
 import time
@@ -78,11 +76,17 @@ def test_the_transport_thread_is_free_while_a_transcription_runs():
     assert returns_within(
         lambda: proto.handle_stt_transcribe_request(PCM, 16000, 2, "fr-fr", board), 1.0), \
         "the transport thread waited for the STT"
-    assert returns_within(
-        lambda: proto.handle_stt_handle_request(PCM, 16000, 2, "fr-fr", board), 1.0)
     assert not board.sent, "answered before the STT finished"
 
+    transport = threading.Thread(
+        target=proto.handle_stt_handle_request, args=(PCM, 16000, 2, "fr-fr", board), daemon=True)
+    transport.start()
+    transport.join(0.3)
+    assert transport.is_alive(), "the transport would read the peer's next message before this utterance"
+
     stt.gate.set()
+    transport.join(5)
+    assert not transport.is_alive()
     proto._stt_worker().join()
     (reply,) = bus_replies(board, "recognizer_loop:transcribe.response")
     assert reply.data["transcriptions"][0][0] == "words 1"
@@ -150,3 +154,30 @@ def test_a_peer_can_not_queue_unbounded_audio():
     transport.join(5)  # its request is queued once the first one is taken
     proto._stt_worker().join()
     assert len(bus_replies(board, "recognizer_loop:transcribe.response")) == STT_MAX_PENDING + 2
+
+
+def test_a_handle_request_on_a_full_queue_waits_and_then_returns():
+    stt = HeldSTT()
+    stt.gate.clear()
+    proto, board = make_protocol(stt), make_client()
+    order: list = []
+    board.send = lambda m: order.append("reply")
+    proto.hm_protocol.handle_inject_agent_msg = lambda m, c: order.append("utterance")
+
+    proto.handle_stt_transcribe_request(PCM, 16000, 2, "en-us", board)
+    deadline = time.monotonic() + 5
+    while not stt.calls and time.monotonic() < deadline:
+        time.sleep(0.01)  # the first one is being transcribed
+    for _ in range(STT_MAX_PENDING):
+        proto.handle_stt_transcribe_request(PCM, 16000, 2, "en-us", board)
+
+    transport = threading.Thread(
+        target=proto.handle_stt_handle_request, args=(PCM, 16000, 2, "en-us", board), daemon=True)
+    transport.start()
+    transport.join(0.3)
+    assert transport.is_alive()
+
+    stt.gate.set()
+    transport.join(5)
+    assert not transport.is_alive(), "the handle request never returned"
+    assert order == ["reply"] * (STT_MAX_PENDING + 1) + ["utterance"]

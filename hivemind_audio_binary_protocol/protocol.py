@@ -557,7 +557,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
 
     @property
     def asr_handler(self) -> ASRHandler:
-        """The helper that runs binary STT requests off the transport thread, made on first use."""
+        """The helper that runs binary STT requests on one worker thread, made on first use."""
         handler = self.__dict__.get("_asr_handler")
         if handler is None:
             with _HANDLER_LOCK:
