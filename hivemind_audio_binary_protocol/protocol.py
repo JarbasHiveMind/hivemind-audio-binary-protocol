@@ -30,6 +30,7 @@ from ovos_simple_listener import SimpleListener, ListenerCallbacks
 from ovos_utils.fakebus import FakeBus
 from ovos_utils.log import LOG
 
+from hivemind_audio_binary_protocol.tts_handler import TTSHandler
 from hivemind_audio_binary_protocol.transformers import (AudioTransformersService,
                                                          DialogTransformersService,
                                                          MetadataTransformersService,
@@ -46,6 +47,10 @@ SAMPLE_WIDTH = 2
 
 def _is_supported_audio_format(sample_rate: int, sample_width: int) -> bool:
     return sample_rate == SAMPLE_RATE and sample_width == SAMPLE_WIDTH
+
+
+#: Makes the lazily created helpers once.
+_HANDLER_LOCK = threading.Lock()
 
 
 class AudioCallbacks(ListenerCallbacks):
@@ -301,6 +306,11 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         self.agent_protocol.bus.on("speak:b64_audio", self.handle_speak_b64)
         self.agent_protocol.bus.on("speak:synth", self.handle_speak_synth)
 
+        # sentences synthesised ahead of their speak:synth (see tts_handler.TTSHandler)
+        if self.config.get("tts_prefetch", False):
+            self.agent_protocol.bus.on("speak", self.handle_speak_prefetch)
+            self.agent_protocol.bus.on("ovos.utterance.speak", self.handle_speak_prefetch)
+
     def add_listener(self, client: HiveMindClientConnection) -> None:
         """
         Register and start a per-client audio listener and message forwarder.
@@ -405,6 +415,17 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         transformed, _ = self.tts_transformers.transform(tmp_path)
         return transformed
 
+    @property
+    def tts_handler(self) -> TTSHandler:
+        """The helper that synthesises sentences ahead and joins them to ``speak:synth``, made on first use."""
+        handler = self.__dict__.get("_tts_handler")
+        if handler is None:
+            with _HANDLER_LOCK:
+                handler = self.__dict__.get("_tts_handler")
+                if handler is None:
+                    handler = self.__dict__["_tts_handler"] = TTSHandler(self)
+        return handler
+
     def get_tts(self, message: Optional[Message] = None) -> str:
         """
         Generate TTS audio for the given utterance.
@@ -415,10 +436,15 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         Returns:
             str: Path to the generated audio file.
         """
-        utterance = message.data['utterance']
-        ctxt = self.plugins.tts._get_ctxt({"message": message})
-        wav, _ = self.plugins.tts.synth(utterance, ctxt)
-        return self.transform_tts_audio(str(wav))
+        return self.tts_handler.get_tts(message)
+
+    def handle_speak_prefetch(self, message: Message) -> None:
+        """Queue a reply sentence's synthesis as the hub forwards it (``TTSHandler.prefetch``).
+
+        Args:
+            message: A ``speak`` or ``ovos.utterance.speak`` from the agent.
+        """
+        self.tts_handler.prefetch(message)
 
     def get_b64_tts(self, message: Optional[Message] = None) -> str:
         """
