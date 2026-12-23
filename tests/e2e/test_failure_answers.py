@@ -200,24 +200,86 @@ def test_speak_synth_uses_the_language_of_the_message(audio_topology):
     assert [lang.lower() for lang in langs] == ["pt-pt"]
 
 
-@pytest.mark.parametrize("bin_type", [HiveMindBinaryPayloadType.STT_AUDIO_TRANSCRIBE,
-                                      HiveMindBinaryPayloadType.STT_AUDIO_HANDLE],
-                         ids=["transcribe", "handle"])
-def test_binary_stt_without_a_language_uses_the_session_language(audio_topology, bin_type):
-    _, master, satellite, _, stt = audio_topology
-    _set_stt(stt, [("hello", 1.0)])
-    heard = _listen(satellite, TRANSCRIBE)
+def _deployment_in_portuguese(master, protocol):
+    """The STT of the server is set to pt-PT, and the client declares en-US."""
+    protocol.plugins.stt.lang = "pt-PT"
     (client,) = master.hm_protocol.clients.values()
-    client.sess.lang = "gl-ES"
+    client.sess.lang = "en-US"
 
-    _binary(satellite, bin_type)
+
+def _request(satellite, path, lang):
+    lang = {"lang": lang} if lang else {}
+    if path == "transcribe":
+        _binary(satellite, HiveMindBinaryPayloadType.STT_AUDIO_TRANSCRIBE, **lang)
+    elif path == "handle":
+        _binary(satellite, HiveMindBinaryPayloadType.STT_AUDIO_HANDLE, **lang)
+    else:
+        satellite.send(Message(f"recognizer_loop:{path}", {"audio": B64, **lang}))
+
+
+PATHS = ["transcribe", "handle", "b64_transcribe", "b64_audio"]
+LANGUAGES = {  # asked, detected, expected
+    "default": (None, None, "pt-PT"),
+    "request-wins": ("es-ES", "fr-FR", "es-ES"),
+    "detected": (None, "fr-FR", "fr-FR"),
+}
+
+
+@pytest.mark.parametrize("case", LANGUAGES)
+@pytest.mark.parametrize("path", PATHS)
+def test_the_stt_language(audio_topology, path, case):
+    _, master, satellite, protocol, stt = audio_topology
+    asked, detected, expected = LANGUAGES[case]
+    _deployment_in_portuguese(master, protocol)
+    if detected:
+        protocol.transform_audio = lambda audio: (audio, {"stt_lang": detected})
+    _set_stt(stt, [("hello", 1.0)])
+    heard = _listen(satellite, TRANSCRIBE, B64_TRANSCRIBE)
+
+    _request(satellite, path, asked)
     end = time.monotonic() + 5
     while time.monotonic() < end and not (heard or _utterances(master)):
         time.sleep(0.02)
 
     answer = heard[0] if heard else _utterances(master)
-    assert answer.data["lang"] == "gl-ES"
-    assert stt.langs == ["gl-ES"]
+    assert answer.data["lang"] == expected
+    assert stt.langs == [expected]
+
+
+@pytest.mark.parametrize("detected", [None, "fr-FR"])
+@pytest.mark.parametrize("path", ["transcribe", "b64_transcribe"])
+def test_a_failed_transcription_names_the_language_it_used(audio_topology, path, detected):
+    _, master, satellite, protocol, stt = audio_topology
+    _deployment_in_portuguese(master, protocol)
+    if detected:
+        protocol.transform_audio = lambda audio: (audio, {"stt_lang": detected})
+    _set_stt(stt, ConnectionError("503"))
+    heard = _listen(satellite, TRANSCRIBE, B64_TRANSCRIBE)
+
+    _request(satellite, path, None)
+
+    ((_, data),) = _wait(heard)
+    assert data["lang"] == (detected or "pt-PT")
+
+
+@pytest.mark.parametrize("synth", [True, False], ids=["speak:synth", "speak:b64_audio"])
+def test_an_empty_tts_file_is_a_failure(audio_topology, synth):
+    _, _, satellite, protocol, _ = audio_topology
+
+    def get_tts(sentence, wav_file, lang=None, voice=None):
+        open(wav_file, "wb").close()
+        return wav_file, None
+
+    protocol.plugins.tts.get_tts = get_tts
+    protocol.plugins.tts.enable_cache = False
+    heard = _listen(satellite, "speak:synth.error", "speak:b64_audio.response")
+    data = {"utterance": "nothing comes out"}
+
+    satellite.send(Message("speak:synth" if synth else "speak:b64_audio", data))
+
+    expected = ("speak:synth.error", data) if synth else \
+        ("speak:b64_audio.response", {**data, "audio": None})
+    assert _wait(heard) == [expected]
 
 
 @pytest.mark.parametrize("result", [[("hello", 1.0)], [("", 1.0)], ConnectionError("503")],
@@ -229,17 +291,17 @@ def test_microphone_stream(audio_topology, monkeypatch, result):
     monkeypatch.setattr(StubWakeWord, "found_wake_word", lambda self, *a: next(wake, False))
     monkeypatch.setattr(StubWakeWord, "update", lambda self, chunk: None, raising=False)
     heard = _listen(satellite, UNKNOWN, "recognizer_loop:utterance")
-    (client,) = master.hm_protocol.clients.values()
-    client.sess.lang = "gl-ES"
+    _deployment_in_portuguese(master, audio_topology[3])
 
     satellite.send(HiveMessage(HiveMessageType.BINARY, payload=PCM,
                                bin_type=HiveMindBinaryPayloadType.RAW_AUDIO,
                                metadata={"sample_rate": 16000, "sample_width": 2}))
     answers = _wait(heard, seconds=10)
 
-    assert stt.langs == ["gl-ES"]
+    assert stt.langs == ["pt-PT"]
     if result == [("hello", 1.0)]:
-        assert answers == [("recognizer_loop:utterance", {"utterances": ["hello"], "lang": "gl-ES"})]
+        assert answers == [("recognizer_loop:utterance", {"utterances": ["hello"], "lang": "pt-PT"})]
+        assert _utterances(master).data["lang"] == "pt-PT"
     else:
         error = {"error": "stt_failed"} if isinstance(result, Exception) else {}
         assert answers == [(UNKNOWN, error)]

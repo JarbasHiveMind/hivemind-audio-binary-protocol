@@ -55,17 +55,16 @@ _HANDLER_LOCK = threading.Lock()
 
 
 class ListenerSTT:
-    """The STT plugin as one client's listener calls it: in the session language of
-    that client, with a note of whether the last transcription failed."""
+    """The STT plugin as one client's listener calls it, with a note of whether the
+    last transcription failed."""
 
-    def __init__(self, stt: STT, client: HiveMindClientConnection) -> None:
+    def __init__(self, stt: STT) -> None:
         self.stt = stt
-        self.client = client
         self.failed = False
 
     @property
     def lang(self) -> str:
-        return self.client.sess.lang
+        return self.stt.lang
 
     def transcribe(self, audio: AudioData) -> List[Tuple[str, float]]:
         self.failed = True  # the listener takes an exception as "no words"
@@ -365,7 +364,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         ww_cfg = self.config["hotwords"][self.plugins.wakeword]
         LOG.debug(f"Loading client Wake Word '{self.plugins.wakeword}': {ww_cfg}")
 
-        stt = ListenerSTT(self.plugins.stt, client)
+        stt = ListenerSTT(self.plugins.stt)
         AudioBinaryProtocol.listeners[client.peer] = SimpleListener(
             mic=FakeMicrophone(),
             vad=self.plugins.vad,
@@ -493,12 +492,14 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
 
         return encoded
 
-    def transcribe_b64_audio(self, message: Message) -> List[Tuple[str, float]]:
+    def transcribe_b64_audio(self, message: Message,
+                             answer: Optional[Dict[str, Any]] = None) -> List[Tuple[str, float]]:
         """
         Transcribe Base64-encoded audio data.
 
         Args:
             message (Message): A Mycroft Message object containing 'audio' (Base64) and optional 'lang'.
+            answer (dict, optional): Gets the language of the transcription as ``lang``.
 
         Returns:
             List[Tuple[str, float]]: Transcribed utterances with confidence scores, empty when no words were heard.
@@ -514,8 +515,14 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                           message.data.get("sample_rate", SAMPLE_RATE),
                           message.data.get("sample_width", SAMPLE_WIDTH))
         audio, context = self.transform_audio(audio)
-        lang = message.data.get("lang") or context.get("stt_lang") or get_message_lang(message)
+        lang = self._b64_request_lang(message) or context.get("stt_lang") or self.plugins.stt.lang
+        if answer is not None:
+            answer["lang"] = lang
         return words(self.plugins.stt.transcribe(audio, lang))
+
+    @staticmethod
+    def _b64_request_lang(message: Message) -> Optional[str]:
+        return get_message_lang(message) if message.data.get("lang") else None
 
     def _answer(self, message: Message, answer: Message) -> None:
         """Send ``answer`` to the client that sent ``message``; to the agent bus when no client did."""
@@ -642,10 +649,11 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         if error:
             self._answer(message, message.reply("recognizer_loop:speech.recognition.unknown", error))
             return
-        lang = get_message_lang(message)
+        answer = {}
         try:
-            transcriptions = self.transcribe_b64_audio(message)
+            transcriptions = self.transcribe_b64_audio(message, answer)
             if transcriptions:
+                lang = answer["lang"]
                 utterances, context = self.transform_utterances([u[0] for u in transcriptions], lang=lang)
                 context = self.metadata_transformers.transform(context)
         except Exception as e:
@@ -668,13 +676,13 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             LOG.error(f"Can not reply to recognizer_loop:b64_transcribe: "
                       f"unknown source client '{source}'")
             return
-        data = {"lang": get_message_lang(message), "transcriptions": []}
+        data = {"lang": self._b64_request_lang(message) or self.plugins.stt.lang, "transcriptions": []}
         error = self._b64_format_error(message)
         if error:
             data.update(error)
         else:
             try:
-                data["transcriptions"] = self.transcribe_b64_audio(message)
+                data["transcriptions"] = self.transcribe_b64_audio(message, data)
             except Exception as e:
                 LOG.exception(f"b64 STT failed for {source}: {e}")
                 data["error"] = "stt_failed"

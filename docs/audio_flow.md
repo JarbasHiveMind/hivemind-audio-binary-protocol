@@ -76,9 +76,8 @@ conversion is not implemented, so configure the satellite to match the hub's for
 
 ## STT transcription request (one-shot mode)
 
-The satellite sends a single binary frame tagged as an STT request. A request
-without a language code takes the language that an audio transformer detects, else
-the session language of the client. The server:
+The satellite sends a single binary frame tagged as an STT request, with or without
+a language code (see [STT language](#stt-language)). The server:
 
 1. Constructs an `AudioData` object from the raw bytes.
 2. Runs `stt.transcribe(audio, lang)`.
@@ -150,8 +149,21 @@ A sample rate or width that the plugin cannot process gets
 `"sample_width": 2`. A `recognizer_loop:b64_transcribe` request gets those fields
 in its response, with `"transcriptions": []`, and no other message.
 
-The microphone stream and `speak:synth` use the session language of the client,
-and `speak:synth` uses `lang` of the message when it has one.
+A `speak:synth` or `speak:b64_audio` request whose TTS writes an empty file fails.
+
+## STT language
+
+For each STT request, the language is the first of these:
+
+1. `lang` of the request.
+2. The language that an audio transformer detects.
+3. The language of the STT plugin (`stt.lang`), which is the default of the deployment.
+
+The answer and the utterance carry that language. The session language of the
+client does not set it. The microphone stream carries no `lang` and runs no audio
+transformer, so it uses the language of the STT plugin.
+
+TTS uses `lang` of the message, else the session language of the client.
 
 ## TTS flow
 

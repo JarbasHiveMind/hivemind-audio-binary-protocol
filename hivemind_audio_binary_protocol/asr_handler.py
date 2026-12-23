@@ -177,9 +177,12 @@ class ASRHandler:
         if not self.host.accepts_audio_format(sample_rate, sample_width, client):
             return
 
+        answer = {"lang": lang}
+
         def failed() -> None:
             m = Message("recognizer_loop:transcribe.response",
-                        {"transcriptions": [], "lang": lang or client.sess.lang, "error": "stt_failed"})
+                        {"transcriptions": [], "lang": answer["lang"] or self.host.plugins.stt.lang,
+                         "error": "stt_failed"})
             client.send(HiveMessage(HiveMessageType.BUS, payload=m))
 
         if self.on_transcribe_request is not None:
@@ -187,15 +190,15 @@ class ASRHandler:
                 self.on_transcribe_request(client)
             except Exception as e:  # the hook must not fail the connection or lose the request
                 LOG.exception(f"on_transcribe_request failed for {client.peer}: {e}")
-        self.run(lambda: self._transcribe_and_reply(bin_data, sample_rate, sample_width, lang, client),
+        self.run(lambda: self._transcribe_and_reply(bin_data, sample_rate, sample_width, answer, client),
                  failed, client)
 
-    def _transcribe_and_reply(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
+    def _transcribe_and_reply(self, bin_data: bytes, sample_rate: int, sample_width: int, answer: Dict[str, str],
                               client: HiveMindClientConnection) -> None:
         """The STT thread's half of ``handle_transcribe_request``."""
         audio = AudioData(bin_data, sample_rate, sample_width)
         audio, context = self.host.transform_audio(audio)
-        lang = lang or context.get("stt_lang") or client.sess.lang
+        lang = answer["lang"] = answer["lang"] or context.get("stt_lang") or self.host.plugins.stt.lang
         tx = words(self.host.plugins.stt.transcribe(audio, lang))
         m = Message("recognizer_loop:transcribe.response", {"transcriptions": tx, "lang": lang})
         client.send(HiveMessage(HiveMessageType.BUS, payload=m))
@@ -241,7 +244,7 @@ class ASRHandler:
         host = self.host
         audio = AudioData(bin_data, sample_rate, sample_width)
         audio, audio_context = host.transform_audio(audio)
-        lang = lang or audio_context.get("stt_lang") or client.sess.lang
+        lang = lang or audio_context.get("stt_lang") or host.plugins.stt.lang
         tx = words(host.plugins.stt.transcribe(audio, lang))
         if tx:
             utts = [t[0].rstrip(" '\"").lstrip(" '\"") for t in tx]

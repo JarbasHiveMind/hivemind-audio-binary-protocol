@@ -5,6 +5,7 @@ the sentence. ``TTSHandler`` synthesises the sentence as soon as the server forw
 later ``speak:synth`` joins that synthesis instead of starting its own. ``AudioBinaryProtocol`` only delegates to it.
 Nothing is prefetched while dialog transformers are loaded, or with the TTS cache off.
 """
+import os
 import threading
 from concurrent.futures import Future
 from typing import Any, Dict, Iterable, Optional, Set, Tuple
@@ -86,7 +87,10 @@ class TTSHandler:
                 LOG.warning(f"prefetched TTS failed ({e!r}), synthesising again")
         if wav is None:
             wav, _ = self._synth(utterance, ctxt)
-        return self.host.transform_tts_audio(str(wav))
+        wav = str(self.host.transform_tts_audio(str(wav)))
+        if not os.path.getsize(wav):
+            raise RuntimeError(f"the TTS engine wrote an empty file: {wav}")
+        return wav
 
     def synth_ahead(self, utterance: str, ctxt: Any, peers: Iterable[str]) -> None:
         """Queue the synthesis of ``utterance`` unless one is already queued or
