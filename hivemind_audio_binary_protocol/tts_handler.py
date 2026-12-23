@@ -10,6 +10,7 @@ from concurrent.futures import Future
 from typing import Any, Dict, Iterable, Optional, Set, Tuple
 
 from ovos_bus_client.message import Message
+from ovos_bus_client.util import get_message_lang
 from ovos_plugin_manager.utils.tts_cache import hash_sentence
 from ovos_utils.log import LOG
 
@@ -71,7 +72,7 @@ class TTSHandler:
         """
         utterance = message.data['utterance']
         tts = self.host.plugins.tts
-        ctxt = tts._get_ctxt({"message": message})
+        ctxt = tts._get_ctxt({"message": message, "lang": get_message_lang(message)})
         wav = None
         with self.lock:
             ahead = self.synths.get(self.get_cache_key(utterance, ctxt))
@@ -192,4 +193,4 @@ class TTSHandler:
             return
         # the request the client will send: same session, so the same voice
         synth = Message("speak:synth", {"utterance": utterance}, message.context)
-        self.synth_ahead(utterance, self.host.plugins.tts._get_ctxt({"message": synth}), peers)
+        self.synth_ahead(utterance, self.host.plugins.tts._get_ctxt({"message": synth, "lang": get_message_lang(synth)}), peers)

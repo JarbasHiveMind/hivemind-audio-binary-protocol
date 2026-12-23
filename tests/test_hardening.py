@@ -80,14 +80,13 @@ def test_fake_microphone_stop_still_poisons_with_none():
 
 # --- C2: b64 STT honours the format guard ----------------------------------
 
-def test_transcribe_b64_audio_rejects_unsupported_format():
+def test_b64_audio_rejects_unsupported_format():
     proto = _make_protocol()
     message = Message("recognizer_loop:b64_audio",
-                       {"audio": "aGVsbG8gd29ybGQ=", "sample_rate": 44100, "sample_width": 2})
+                       {"audio": "aGVsbG8gd29ybGQ=", "sample_rate": 8000, "sample_width": 2})
 
-    result = proto.transcribe_b64_audio(message)
+    proto.handle_audio_b64(message)
 
-    assert result == []
     assert not proto.plugins.stt.transcribe.called, (
         "b64 audio in an unsupported format was handed to the STT plugin")
 
@@ -105,15 +104,16 @@ def test_transcribe_b64_audio_in_supported_format_still_works():
 
 # --- C3: malformed b64 / unknown source never hang -------------------------
 
-def test_transcribe_b64_audio_malformed_blob_does_not_raise():
+def test_b64_audio_malformed_blob_does_not_raise():
     proto = _make_protocol()
     message = Message("recognizer_loop:b64_audio",
                        {"audio": "aGVsbG8", "sample_rate": 16000, "sample_width": 2})
 
-    result = proto.transcribe_b64_audio(message)  # must not raise binascii.Error
+    proto.handle_audio_b64(message)  # must not raise binascii.Error
 
-    assert result == []
     assert not proto.plugins.stt.transcribe.called
+    (answer,), _ = proto.hm_protocol.agent_protocol.bus.emit.call_args
+    assert answer.msg_type == "recognizer_loop:speech.recognition.unknown"
 
 
 def test_handle_transcribe_b64_unknown_source_does_not_raise():
