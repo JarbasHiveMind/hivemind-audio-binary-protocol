@@ -76,8 +76,8 @@ conversion is not implemented, so configure the satellite to match the hub's for
 
 ## STT transcription request (one-shot mode)
 
-The satellite sends a single binary frame tagged as an STT request with a language
-code. The hub:
+The satellite sends a single binary frame tagged as an STT request, with or without
+a language code (see [STT language](#stt-language)). The server:
 
 1. Constructs an `AudioData` object from the raw bytes.
 2. Runs `stt.transcribe(audio, lang)`.
@@ -129,6 +129,41 @@ from one peer must reach the bus in the order received (HIVEMIND-BRIDGE-1 §6),
 so a stop that the peer sends after its audio can not arrive before the speech.
 The other connections are not served during this time, which includes the
 transcriptions that are already queued.
+
+## Answers without a result
+
+Each request gets an answer, also when there is no result. A transcription without
+a word is not sent to the agent.
+
+| Request | The plugin failed | No words heard |
+|---|---|---|
+| STT transcription | `recognizer_loop:transcribe.response`, `"transcriptions": []`, `"error": "stt_failed"` | The same without `error` |
+| STT handle, microphone stream, `recognizer_loop:b64_audio` | `recognizer_loop:speech.recognition.unknown`, `"error": "stt_failed"` | The same type with no data |
+| `recognizer_loop:b64_transcribe` | `recognizer_loop:b64_transcribe.response`, `"transcriptions": []`, `"error": "stt_failed"` | The same without `error` |
+| `speak:synth` | `speak:synth.error` with `utterance` | |
+| `speak:b64_audio` | `speak:b64_audio.response`, the data of the request and `"audio": null` | |
+
+A sample rate or width that the plugin cannot process gets
+`recognizer_loop:speech.recognition.unknown` with
+`"error": "unsupported_audio_format"`, `"sample_rate": 16000` and
+`"sample_width": 2`. A `recognizer_loop:b64_transcribe` request gets those fields
+in its response, with `"transcriptions": []`, and no other message.
+
+A `speak:synth` or `speak:b64_audio` request whose TTS writes an empty file fails.
+
+## STT language
+
+For each STT request, the language is the first of these:
+
+1. `lang` of the request.
+2. The language that an audio transformer detects.
+3. The language of the STT plugin (`stt.lang`), which is the default of the deployment.
+
+The answer and the utterance carry that language. The session language of the
+client does not set it. The microphone stream carries no `lang` and runs no audio
+transformer, so it uses the language of the STT plugin.
+
+TTS uses `lang` of the message, else the session language of the client.
 
 ## TTS flow
 

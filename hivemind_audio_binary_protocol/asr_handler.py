@@ -25,6 +25,11 @@ from ovos_utils.log import LOG
 STT_MAX_PENDING = 8
 
 
+def words(transcriptions: Optional[List[Tuple[str, float]]]) -> List[Tuple[str, float]]:
+    """The transcriptions that hold a word: an engine can report "nothing" as an empty text."""
+    return [t for t in transcriptions or [] if t[0] and t[0].strip(" '\"")]
+
+
 class SerialWorker:
     """Runs jobs one at a time, in the order they were given, on a daemon
     thread of its own.
@@ -172,9 +177,12 @@ class ASRHandler:
         if not self.host.accepts_audio_format(sample_rate, sample_width, client):
             return
 
+        answer = {"lang": lang}
+
         def failed() -> None:
             m = Message("recognizer_loop:transcribe.response",
-                        {"transcriptions": [], "lang": lang, "error": "stt_failed"})
+                        {"transcriptions": [], "lang": answer["lang"] or self.host.plugins.stt.lang,
+                         "error": "stt_failed"})
             client.send(HiveMessage(HiveMessageType.BUS, payload=m))
 
         if self.on_transcribe_request is not None:
@@ -182,17 +190,16 @@ class ASRHandler:
                 self.on_transcribe_request(client)
             except Exception as e:  # the hook must not fail the connection or lose the request
                 LOG.exception(f"on_transcribe_request failed for {client.peer}: {e}")
-        self.run(lambda: self._transcribe_and_reply(bin_data, sample_rate, sample_width, lang, client),
+        self.run(lambda: self._transcribe_and_reply(bin_data, sample_rate, sample_width, answer, client),
                  failed, client)
 
-    def _transcribe_and_reply(self, bin_data: bytes, sample_rate: int, sample_width: int, lang: str,
+    def _transcribe_and_reply(self, bin_data: bytes, sample_rate: int, sample_width: int, answer: Dict[str, str],
                               client: HiveMindClientConnection) -> None:
         """The STT thread's half of ``handle_transcribe_request``."""
         audio = AudioData(bin_data, sample_rate, sample_width)
         audio, context = self.host.transform_audio(audio)
-        if context.get("stt_lang") and not lang:
-            lang = context["stt_lang"]
-        tx = self.host.plugins.stt.transcribe(audio, lang)
+        lang = answer["lang"] = answer["lang"] or context.get("stt_lang") or self.host.plugins.stt.lang
+        tx = words(self.host.plugins.stt.transcribe(audio, lang))
         m = Message("recognizer_loop:transcribe.response", {"transcriptions": tx, "lang": lang})
         client.send(HiveMessage(HiveMessageType.BUS, payload=m))
         if self.on_transcribed is not None:
@@ -237,9 +244,8 @@ class ASRHandler:
         host = self.host
         audio = AudioData(bin_data, sample_rate, sample_width)
         audio, audio_context = host.transform_audio(audio)
-        if audio_context.get("stt_lang") and not lang:
-            lang = audio_context["stt_lang"]
-        tx = host.plugins.stt.transcribe(audio, lang)
+        lang = lang or audio_context.get("stt_lang") or host.plugins.stt.lang
+        tx = words(host.plugins.stt.transcribe(audio, lang))
         if tx:
             utts = [t[0].rstrip(" '\"").lstrip(" '\"") for t in tx]
             utts, context = host.transform_utterances(utts, lang)
@@ -250,6 +256,6 @@ class ASRHandler:
                         context=context)
             host.hm_protocol.handle_inject_agent_msg(m, client)
         else:
-            LOG.info(f"STT transcription error for client: {client.peer}")
+            LOG.info(f"No words heard from client: {client.peer}")
             m = Message("recognizer_loop:speech.recognition.unknown")
             client.send(HiveMessage(HiveMessageType.BUS, payload=m))

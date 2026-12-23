@@ -5,11 +5,13 @@ the sentence. ``TTSHandler`` synthesises the sentence as soon as the server forw
 later ``speak:synth`` joins that synthesis instead of starting its own. ``AudioBinaryProtocol`` only delegates to it.
 Nothing is prefetched while dialog transformers are loaded, or with the TTS cache off.
 """
+import os
 import threading
 from concurrent.futures import Future
 from typing import Any, Dict, Iterable, Optional, Set, Tuple
 
 from ovos_bus_client.message import Message
+from ovos_bus_client.util import get_message_lang
 from ovos_plugin_manager.utils.tts_cache import hash_sentence
 from ovos_utils.log import LOG
 
@@ -71,7 +73,7 @@ class TTSHandler:
         """
         utterance = message.data['utterance']
         tts = self.host.plugins.tts
-        ctxt = tts._get_ctxt({"message": message})
+        ctxt = tts._get_ctxt({"message": message, "lang": get_message_lang(message)})
         wav = None
         with self.lock:
             ahead = self.synths.get(self.get_cache_key(utterance, ctxt))
@@ -85,7 +87,10 @@ class TTSHandler:
                 LOG.warning(f"prefetched TTS failed ({e!r}), synthesising again")
         if wav is None:
             wav, _ = self._synth(utterance, ctxt)
-        return self.host.transform_tts_audio(str(wav))
+        wav = str(self.host.transform_tts_audio(str(wav)))
+        if not os.path.getsize(wav):
+            raise RuntimeError(f"the TTS engine wrote an empty file: {wav}")
+        return wav
 
     def synth_ahead(self, utterance: str, ctxt: Any, peers: Iterable[str]) -> None:
         """Queue the synthesis of ``utterance`` unless one is already queued or
@@ -192,4 +197,4 @@ class TTSHandler:
             return
         # the request the client will send: same session, so the same voice
         synth = Message("speak:synth", {"utterance": utterance}, message.context)
-        self.synth_ahead(utterance, self.host.plugins.tts._get_ctxt({"message": synth}), peers)
+        self.synth_ahead(utterance, self.host.plugins.tts._get_ctxt({"message": synth, "lang": get_message_lang(synth)}), peers)
