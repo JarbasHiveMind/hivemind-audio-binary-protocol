@@ -147,8 +147,8 @@ a word is not sent to the agent.
 A sample rate or width that the plugin cannot process gets
 `recognizer_loop:speech.recognition.unknown` with
 `"error": "unsupported_audio_format"`, `"sample_rate": 16000` and
-`"sample_width": 2`. A `recognizer_loop:b64_transcribe` request also gets its
-response, with `"error": "stt_failed"`.
+`"sample_width": 2`. A `recognizer_loop:b64_transcribe` request gets those fields
+in its response, with `"transcriptions": []`, and no other message.
 
 The microphone stream and `speak:synth` use the session language of the client,
 and `speak:synth` uses `lang` of the message when it has one.

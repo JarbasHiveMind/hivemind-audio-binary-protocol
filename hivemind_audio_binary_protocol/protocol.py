@@ -525,18 +525,16 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         else:
             client.send(HiveMessage(HiveMessageType.BUS, payload=answer))
 
-    def _refuses_b64_format(self, message: Message) -> bool:
-        """True when the stated audio format cannot be processed; the sender was told."""
+    def _b64_format_error(self, message: Message) -> Optional[Dict[str, Any]]:
+        """The error fields for a stated audio format that cannot be processed, else None."""
         sample_rate = message.data.get("sample_rate", SAMPLE_RATE)
         sample_width = message.data.get("sample_width", SAMPLE_WIDTH)
         if _is_supported_audio_format(sample_rate, sample_width):
-            return False
+            return None
         LOG.error(f"Rejecting b64 audio: unsupported format ({sample_rate}, {sample_width}), "
                   f"expected: ({SAMPLE_RATE}, {SAMPLE_WIDTH})")
-        self._answer(message, message.reply("recognizer_loop:speech.recognition.unknown",
-                                            {"error": "unsupported_audio_format",
-                                             "sample_rate": SAMPLE_RATE, "sample_width": SAMPLE_WIDTH}))
-        return True
+        return {"error": "unsupported_audio_format",
+                "sample_rate": SAMPLE_RATE, "sample_width": SAMPLE_WIDTH}
 
     ###############
     def handle_microphone_input(self, bin_data: bytes, sample_rate: int, sample_width: int,
@@ -640,7 +638,9 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         self.asr_handler.handle_handle_request(bin_data, sample_rate, sample_width, lang, client)
 
     def handle_audio_b64(self, message: Message):
-        if self._refuses_b64_format(message):
+        error = self._b64_format_error(message)
+        if error:
+            self._answer(message, message.reply("recognizer_loop:speech.recognition.unknown", error))
             return
         lang = get_message_lang(message)
         try:
@@ -669,8 +669,9 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                       f"unknown source client '{source}'")
             return
         data = {"lang": get_message_lang(message), "transcriptions": []}
-        if self._refuses_b64_format(message):
-            data["error"] = "stt_failed"
+        error = self._b64_format_error(message)
+        if error:
+            data.update(error)
         else:
             try:
                 data["transcriptions"] = self.transcribe_b64_audio(message)

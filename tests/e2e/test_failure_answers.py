@@ -148,9 +148,7 @@ def test_b64_transcribe_in_an_unsupported_format(audio_topology):
     satellite.send(Message("recognizer_loop:b64_transcribe",
                            {"audio": B64, "sample_rate": 8000, "lang": "en-us"}))
 
-    assert _wait(heard) == [
-        (UNKNOWN, UNSUPPORTED),
-        (B64_TRANSCRIBE, {"lang": "en-US", "transcriptions": [], "error": "stt_failed"})]
+    assert _wait(heard) == [(B64_TRANSCRIBE, {"lang": "en-US", "transcriptions": [], **UNSUPPORTED})]
     assert stt.transcribed == []
 
 
