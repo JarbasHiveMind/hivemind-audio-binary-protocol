@@ -66,32 +66,60 @@ ABC. It exposes a `queue: Queue[Optional[bytes]]` — callers put raw PCM chunks
 [Audio format](#audio-format). Each satellite has its own converter, because the
 converter keeps its state between two frames. Converted audio goes to the listener in
 chunks of 32 ms or more, because the WebRTC VAD hears nothing in a chunk of less than
-30 ms. A frame that has the format of the plugins goes to the listener as it is.
+30 ms. A frame that is 16 kHz and 16-bit already goes to the listener as it is. When the
+server uses the WebRTC VAD, send such frames with 30 ms of audio or more.
 
 ## Audio format
 
 The STT, VAD, wake word and audio transformer plugins get mono signed 16-bit PCM at
-16 kHz. The server converts speech in another format on every path: the microphone
-stream, the two STT requests and the base64 messages.
+16 kHz. The server converts speech of another sample rate or sample width on every path:
+the microphone stream, the two STT requests and the base64 messages.
 
-The satellite states its format in `sample_rate` (Hz) and `sample_width` (bytes for each
-sample). For a binary frame, the two fields are in the metadata. For a base64 message,
-they are in the data. Without them the server reads the audio as 16000 Hz and 2 bytes.
+The satellite states the two values as JSON numbers:
 
-| Property | Accepted |
-|---|---|
-| `sample_rate` | 8000 to 384000, a whole number |
-| `sample_width` | 1 (unsigned), 2, 3 or 4 (signed, little-endian) |
-| Channels | 1. No field states the channels, so mix stereo to mono before you send it. |
-| Container | None. The server does not read a WAV header, so send only the samples. |
+| Field | Accepted | When it is missing |
+|---|---|---|
+| `sample_rate` | 8000 to 384000 Hz, a whole number | 16000 |
+| `sample_width` | 1, 2, 3 or 4 bytes for each sample | 2 |
 
-The server can not convert another format, and refuses it. The satellite gets
-`recognizer_loop:speech.recognition.unknown` with
-`{"error": "unsupported_audio_format", "sample_rate": 16000, "sample_width": 2}`. The two
-numbers are a format that the server accepts, not the format that it got. A
-`recognizer_loop:b64_transcribe` request gets those fields in its response, with
-`"transcriptions": []`, and no other message. A microphone stream is refused once, not
-once for each frame, and goes on when the satellite sends a format that can be converted.
+For a binary frame, the fields are in the metadata. For a base64 message, they are in
+the data, next to `audio`:
+
+```json
+{
+  "type": "recognizer_loop:b64_transcribe",
+  "data": {"audio": "<base64>", "sample_rate": 48000, "sample_width": 2, "lang": "en-US"}
+}
+```
+
+The server checks only these two values. It can not detect samples of another kind, and
+their transcription is wrong. Send samples that have these properties:
+
+- Mono. Mix stereo to mono first.
+- Integers, little-endian. One byte is unsigned, and the other widths are signed. Convert
+  float samples, for example those of the Web Audio API, to 16-bit integers.
+- Packed. A width of 3 is three bytes for each sample (`S24_3LE` in ALSA). `S24_LE` has
+  four bytes for each sample and a lower level, so convert it first.
+- Whole. End each frame of a microphone stream after a complete sample. A frame can end
+  in the middle of a sample only when the next frame has the other bytes of it.
+- No WAV header or other container.
+
+The conversion has no low-pass filter, so sound above 8 kHz comes back as noise at a lower
+frequency. Speech has little energy there. For the best result, record at 16 kHz.
+
+### A format that is refused
+
+The satellite gets `recognizer_loop:speech.recognition.unknown` with
+`{"error": "unsupported_audio_format", "sample_rate": 16000, "sample_width": 2}` when one
+of the two values is not in the table. The numbers in the answer are a format that the
+server accepts, not the format that it got. Correct the two fields, or record at
+16000 Hz with 2 bytes. The width is for one sample of one channel: a width of 6 can be
+stereo with 24 bits, which the satellite must mix to mono and send with a width of 3.
+
+A `recognizer_loop:b64_transcribe` request gets `recognizer_loop:b64_transcribe.response`
+with the same fields, `lang` and `"transcriptions": []`, and no other message. A
+microphone stream is refused and logged once, not once for each frame, and goes on when the
+satellite sends a format that can be converted.
 
 ## STT transcription request (one-shot mode)
 

@@ -7,7 +7,7 @@ import pytest
 from hivemind_bus_client.message import HiveMessageType
 
 from hivemind_audio_binary_protocol.audio_format import SpeechConverter, can_convert, speech
-from hivemind_audio_binary_protocol.protocol import MIN_CHUNK, AudioBinaryProtocol, FakeMicrophone
+from hivemind_audio_binary_protocol.protocol import MIN_CHUNK, STREAM_GAP, AudioBinaryProtocol, FakeMicrophone
 
 RATES = [8000, 16000, 22050, 44100, 48000, 384000]
 WIDTHS = [1, 2, 3, 4]
@@ -68,7 +68,7 @@ def test_a_rate_that_can_be_converted(rate):
 
 @pytest.mark.parametrize("rate, width", [
     (7999, 2), (384001, 2), (0, 2), (-16000, 2), (44100.5, 2), (math.nan, 2), (math.inf, 2),
-    (None, 2), ("48000", 2), ([48000], 2), (16000, 0), (16000, 5), (16000, 2.5), (16000, None), (16000, "2"),
+    (None, 2), ("48000", 2), ([48000], 2), (True, 2), (16000, 0), (16000, 5), (16000, 2.5), (16000, None), (16000, "2"), (16000, True),
 ], ids=str)
 def test_a_format_that_can_not_be_converted(rate, width):
     assert not can_convert(rate, width)
@@ -103,9 +103,20 @@ def test_a_stream_in_the_right_format_keeps_its_frames():
 
 def test_a_stream_can_change_its_format():
     mic = FakeMicrophone()
-    mic.put_audio(_level(48000, 4, 0.01), 48000, 4)
-    mic.put_audio(_level(16000, 2, 0.1), 16000, 2)
-    assert abs(len(b"".join(_chunks(mic))) - 3520) <= 4  # 110 ms
+    mic.put_audio(_level(48000, 4), 48000, 4)
+    mic.put_audio(_level(44100, 2), 44100, 2)
+    mic.put_audio(_level(16000, 2), 16000, 2)
+    assert abs(len(b"".join(_chunks(mic))) - 9600) <= 8  # 300 ms
+
+
+def test_a_stream_that_ends_in_the_middle_of_a_sample_does_not_shift_the_next_one():
+    mic = FakeMicrophone()
+    mic.put_audio(_level(48000, 3) + b"\x01", 48000, 3)
+    _chunks(mic)
+    mic.last_frame -= STREAM_GAP + 1
+
+    mic.put_audio(_level(48000, 3), 48000, 3)
+    assert b"".join(_chunks(mic)) == speech(_level(48000, 3), 48000, 3).frame_data
 
 
 # --- the refusal ------------------------------------------------------------
@@ -163,3 +174,6 @@ def test_a_stream_is_refused_once_and_can_go_on_in_another_format():
     proto.handle_microphone_input(_level(48000, 2), 48000, 2, client)
     assert _answers(client) == [REFUSAL]
     assert abs(len(b"".join(_chunks(mic))) - 3200) <= 4
+
+    proto.handle_microphone_input(b"\x00" * 4096, 48000, 5, client)
+    assert _answers(client) == [REFUSAL, REFUSAL]

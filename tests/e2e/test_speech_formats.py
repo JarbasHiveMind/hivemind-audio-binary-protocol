@@ -107,6 +107,7 @@ def wait_for(condition, seconds=10):
     ((16000, 2), (16000, 2)),
     ((44100, 2), (48000, 2)),
     ((48000, 4), (8000, 1)),
+    ((48000, 3), (48000, 3)),
 ], ids=str)
 def test_each_satellite_is_heard_in_its_own_format(mesh, path, formats):
     (first, second), utterances = mesh

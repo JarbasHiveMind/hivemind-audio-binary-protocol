@@ -22,8 +22,10 @@ MAX_SAMPLE_RATE = 384000
 
 def can_convert(sample_rate: Any, sample_width: Any) -> bool:
     """True when audio of the stated format can be converted. The peer states it, so it can be any JSON value."""
-    return (isinstance(sample_rate, (int, float)) and MIN_SAMPLE_RATE <= sample_rate <= MAX_SAMPLE_RATE
-            and sample_rate == int(sample_rate) and sample_width in (1, 2, 3, 4))
+    if type(sample_rate) not in (int, float) or type(sample_width) not in (int, float):
+        return False
+    return (MIN_SAMPLE_RATE <= sample_rate <= MAX_SAMPLE_RATE and sample_rate == int(sample_rate)
+            and sample_width in (1, 2, 3, 4))
 
 
 class SpeechConverter:

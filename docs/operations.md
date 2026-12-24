@@ -34,17 +34,25 @@ All WakeWord, STT, and TTS processing runs on the hub.
 ## Audio format
 
 A satellite can record at any sample rate from 8000 Hz to 384000 Hz, with 8, 16, 24 or
-32 bits for each sample. The server converts the speech to 16 kHz and 16 bits. The audio
-must be mono, and the satellite must state its rate and its width.
+32 bits for each sample, in mono. The server converts the speech to 16 kHz and 16 bits and
+needs no setting for it.
+
+The satellite must state its rate and its width with the audio. hivemind-mic-satellite and
+HiveMind-voice-relay send the two values of their microphone plugin. When a satellite does
+not state them, the server reads the audio as 16 kHz and 16 bits, and the transcription of
+other audio is wrong. Stereo, float samples and a WAV header also give a wrong
+transcription, with no error in the log. Compare the settings of the satellite with
+[Audio format](audio_flow.md#audio-format) when its transcriptions are always wrong.
 
 16 kHz and 16 bits is the best choice when the microphone supports it: the server has
-nothing to convert, and the stream needs less bandwidth. At 48 kHz it needs three times
-as much.
+nothing to convert, and the stream needs the least bandwidth. 48 kHz needs three times as
+much with 16 bits, and 4.5 times with 24 bits.
 
-Speech in a format that the server can not convert is refused. The log of hivemind-core
-then has a line `Rejecting audio from <satellite>: cannot convert the format (<rate>, <width>)`,
-or `Rejecting b64 audio: ...` for a base64 message. [Audio format](audio_flow.md#audio-format)
-has the exact limits and the answer that the satellite gets.
+A satellite that states a rate or a width outside these limits gets the error
+`unsupported_audio_format`. The log of hivemind-core then has the line
+`Rejecting audio from <satellite>: cannot convert the format (<Hz>, <bytes>)`, or
+`Rejecting b64 audio: ...` for a base64 message. [Audio format](audio_flow.md#audio-format)
+has the exact limits and the remedy.
 
 ## Access key requirements
 

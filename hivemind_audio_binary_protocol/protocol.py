@@ -45,6 +45,11 @@ from hivemind_audio_binary_protocol.transformers import (AudioTransformersServic
 #: The WebRTC VAD hears nothing in a chunk of less than 30 ms.
 MIN_CHUNK = 1024
 
+#: A stream that sends nothing for this many seconds has ended, and the next
+#: frame starts another one. A stream can end in the middle of a sample, and
+#: the rest of that sample would shift all the samples of the next stream.
+STREAM_GAP = 2.0
+
 #: Makes the lazily created helpers once.
 _HANDLER_LOCK = threading.Lock()
 
@@ -147,6 +152,7 @@ class FakeMicrophone(Microphone):
     chunk_size: int = 4096
     converter: SpeechConverter = field(default_factory=SpeechConverter)
     converted: bytes = b""  # audio that is too short for a chunk
+    last_frame: float = 0.0  # time.monotonic() of the last frame of the satellite
 
     def start(self) -> None:
         """
@@ -167,8 +173,11 @@ class FakeMicrophone(Microphone):
             sample_rate: The sample rate that the satellite stated.
             sample_width: The sample width that the satellite stated, in bytes.
         """
-        if self.converter.format != (sample_rate, sample_width):
+        now = time.monotonic()
+        if self.converter.format != (sample_rate, sample_width) or now - self.last_frame > STREAM_GAP:
             self.converter = SpeechConverter(sample_rate, sample_width)
+            self.converted = b""
+        self.last_frame = now
         self.converted += self.converter.convert(frame)
         if len(self.converted) >= MIN_CHUNK or self.converter.is_identity:
             self.put_chunk(self.converted)
