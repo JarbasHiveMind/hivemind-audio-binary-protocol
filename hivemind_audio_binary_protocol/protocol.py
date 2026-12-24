@@ -27,10 +27,11 @@ from ovos_plugin_manager.utils.audio import AudioData
 from ovos_plugin_manager.vad import OVOSVADFactory
 from ovos_plugin_manager.wakewords import OVOSWakeWordFactory
 from ovos_simple_listener import SimpleListener, ListenerCallbacks
+from ovos_spec_tools.messages import SpecMessage
 from ovos_utils.fakebus import FakeBus
 from ovos_utils.log import LOG
 
-from hivemind_audio_binary_protocol.agent_requests import AgentRequests
+from hivemind_audio_binary_protocol.agent_requests import AgentRequests, b64_speech_answer
 from hivemind_audio_binary_protocol.asr_handler import words, ASRHandler, SerialWorker, STT_MAX_PENDING  # noqa: F401
 from hivemind_audio_binary_protocol.tts_handler import TTSHandler
 from hivemind_audio_binary_protocol.transformers import (AudioTransformersService,
@@ -766,7 +767,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         if client is None:
             client = self.hm_protocol.clients[message.context["source"]]
 
-        msg: Message = message.reply("speak:b64_audio.response", dict(message.data))
+        msg: Message = message.reply(b64_speech_answer(message.msg_type), dict(message.data))
         try:
             msg.data["audio"] = self.get_b64_tts(message)
         except Exception as e:
@@ -775,6 +776,10 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         if msg.context.get("destination") is None:
             msg.context["destination"] = "audio"  # ensure not treated as a broadcast
         self._send(client, HiveMessage(HiveMessageType.BUS, msg))
+        if (msg.msg_type == SpecMessage.AUDIO_SPEECH and msg.data["audio"]
+                and message.data.get("listen")):  # OVOS-AUDIO-1 §3.4
+            self._send(client, HiveMessage(HiveMessageType.BUS,
+                                           msg.forward(SpecMessage.MIC_LISTEN.value)))
 
     def handle_speak_synth(self, message: Message,
                            client: Optional[HiveMindClientConnection] = None):

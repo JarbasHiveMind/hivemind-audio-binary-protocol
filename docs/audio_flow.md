@@ -204,7 +204,9 @@ clients or the Web UI).
 ## Audio requests in ordinary messages
 
 A client sends four audio requests as ordinary messages: `recognizer_loop:b64_audio`,
-`recognizer_loop:b64_transcribe`, `speak:b64_audio` and `speak:synth`. The OVOS services
+`recognizer_loop:b64_transcribe`, `speak:b64_audio` and `speak:synth`. The specification name of
+`speak:b64_audio`, `ovos.utterance.speak.b64`, is the same request. Its answer is
+`ovos.audio.speech`, and `ovos.mic.listen` comes after it when the request has `"listen": true`. The OVOS services
 `ovos-dinkum-listener` and `ovos-audio` listen for some of them too. `hivemind-core` offers
 each message of a client to `handle_agent_message()` first. The plugin takes the four
 requests, and they do not reach the agent bus. So the client gets one answer, also when a

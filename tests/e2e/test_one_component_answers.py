@@ -19,6 +19,7 @@ UNKNOWN = "recognizer_loop:speech.recognition.unknown"
 UTTERANCE = "recognizer_loop:utterance"
 STT_ANSWER = "recognizer_loop:b64_transcribe.response"
 TTS_ANSWER = "speak:b64_audio.response"
+SPEC_ANSWERS = ["ovos.audio.speech", "ovos.mic.listen"]
 
 
 @pytest.fixture
@@ -49,6 +50,12 @@ def _listen(satellite, *types):
     for msg_type in types:
         satellite.internal_bus.on(msg_type, heard.append)
     return heard
+
+
+def _received(satellite, *types):
+    """The messages on the wire: the bus of a satellite gives them the other name too."""
+    return [r.payload for r in satellite.recorder.snapshot()
+            if r.direction == "in" and r.msg_type == "bus" and r.payload["type"] in types]
 
 
 def _utterances(master):
@@ -97,6 +104,32 @@ def test_a_synthesis_request_has_one_answer(audio_topology, ovos_services):
 
     answer, = heard
     assert base64.b64decode(answer.data["audio"]).startswith(b"RIFF")
+
+
+@pytest.mark.parametrize("listen, answers", [(True, SPEC_ANSWERS), (False, SPEC_ANSWERS[:1])])
+def test_a_request_with_the_specification_name_gets_that_name_back(
+        audio_topology, ovos_services, listen, answers):
+    _, _, satellite, _, _ = audio_topology
+
+    satellite.send(Message("ovos.utterance.speak.b64", {"utterance": "hi", "listen": listen}))
+    _finish()
+
+    received = _received(satellite, *SPEC_ANSWERS, TTS_ANSWER)
+    assert [m["type"] for m in received] == answers
+    data = received[0]["data"]
+    assert base64.b64decode(data.pop("audio")).startswith(b"RIFF")
+    assert data == {"utterance": "hi", "listen": listen}
+
+
+def test_a_failed_request_with_the_specification_name_gets_that_name_back(audio_topology):
+    _, _, satellite, plugin, _ = audio_topology
+
+    with mock.patch.object(plugin, "get_b64_tts", side_effect=RuntimeError("no audio")):
+        satellite.send(Message("ovos.utterance.speak.b64", {"utterance": "hi", "listen": True}))
+        _finish()
+
+    assert [(m["type"], m["data"]["audio"]) for m in _received(
+        satellite, *SPEC_ANSWERS, TTS_ANSWER)] == [("ovos.audio.speech", None)]
 
 
 def test_what_the_user_says_does_not_wait_for_a_long_answer(audio_topology):

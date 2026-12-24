@@ -13,6 +13,7 @@ from typing import Any, Callable, Deque, Dict, Tuple
 from hivemind_bus_client.message import HiveMessage, HiveMessageType
 from hivemind_core.protocol import HiveMindClientConnection
 from ovos_bus_client.message import Message
+from ovos_spec_tools.messages import SpecMessage
 from ovos_utils.log import LOG
 
 #: Size of the requests in one queue that may wait. A long answer is one speech
@@ -22,6 +23,13 @@ from ovos_utils.log import LOG
 MAX_WAITING_BYTES = 16 * 1024 * 1024
 
 UNKNOWN = "recognizer_loop:speech.recognition.unknown"
+
+
+def b64_speech_answer(request_type: str) -> str:
+    """The type of the answer to a request for base64 speech, in the namespace of the request."""
+    if request_type == SpecMessage.SPEAK_B64:
+        return SpecMessage.AUDIO_SPEECH.value
+    return "speak:b64_audio.response"
 
 
 @dataclass
@@ -49,6 +57,7 @@ class AgentRequests:
             "recognizer_loop:b64_audio": host.handle_audio_b64,
             "recognizer_loop:b64_transcribe": host.handle_transcribe_b64,
             "speak:b64_audio": host.handle_speak_b64,
+            SpecMessage.SPEAK_B64.value: host.handle_speak_b64,
             "speak:synth": host.handle_speak_synth}
         #: By the ``id`` of the connection and by STT or not. A key is here while its
         #: thread runs, and the thread holds the connection. The peer name is no key:
@@ -113,11 +122,13 @@ class AgentRequests:
     @staticmethod
     def _failed(message: Message) -> Message:
         """The answer to a request that was not run, as its handler answers a failure."""
+        no_speech = (b64_speech_answer(message.msg_type), {**message.data, "audio": None})
         answers: Dict[str, Tuple[str, Dict[str, Any]]] = {
             "recognizer_loop:b64_audio": (UNKNOWN, {"error": "stt_failed"}),
             "recognizer_loop:b64_transcribe": (
                 "recognizer_loop:b64_transcribe.response",
                 {"lang": message.data.get("lang"), "transcriptions": [], "error": "stt_failed"}),
-            "speak:b64_audio": ("speak:b64_audio.response", {**message.data, "audio": None}),
+            "speak:b64_audio": no_speech,
+            SpecMessage.SPEAK_B64.value: no_speech,
             "speak:synth": ("speak:synth.error", {"utterance": message.data.get("utterance")})}
         return message.reply(*answers[message.msg_type])
