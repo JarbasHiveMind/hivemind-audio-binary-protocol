@@ -1,31 +1,123 @@
-"""HIVEMIND-AUDIO-1 §2 — stated audio format must be honoured or rejected.
-
-"A receiver that cannot process the stated format MUST reject the payload
-rather than misinterpret the bytes — there is no in-band format negotiation
-in a raw stream."
-
-This node processes 16 kHz signed 16-bit PCM. The RAW_AUDIO path already
-refuses anything else; the two STT paths used to hand whatever the peer
-declared straight to the STT plugin, which turns a wrong sample rate into a
-garbage transcript instead of a rejection.
-"""
+"""The conversion of speech to 16 kHz 16-bit PCM, and the refusal of a format that can not be converted."""
+import math
+import struct
 from unittest.mock import MagicMock
 
+import pytest
 from hivemind_bus_client.message import HiveMessageType
 
-from hivemind_audio_binary_protocol.protocol import AudioBinaryProtocol
+from hivemind_audio_binary_protocol.audio_format import SpeechConverter, can_convert, speech
+from hivemind_audio_binary_protocol.protocol import MIN_CHUNK, AudioBinaryProtocol, FakeMicrophone
 
+RATES = [8000, 16000, 22050, 44100, 48000, 384000]
+WIDTHS = [1, 2, 3, 4]
+
+
+def _level(rate, width, seconds=0.1):
+    """A constant level, a quarter of full scale."""
+    value = 160 if width == 1 else 1 << (8 * width - 3)  # 8-bit samples are unsigned
+    return value.to_bytes(width, "little") * int(rate * seconds)
+
+
+def _sweep(width, samples=4800):
+    """Samples that all differ from their neighbours."""
+    peak = 1 << (8 * width - 2)
+    return b"".join((round(peak * math.sin(n * n / 9000)) + (128 if width == 1 else 0))
+                    .to_bytes(width, "little", signed=width > 1) for n in range(samples))
+
+
+def _samples(pcm):
+    return struct.unpack(f"<{len(pcm) // 2}h", pcm)
+
+
+@pytest.mark.parametrize("rate", RATES)
+@pytest.mark.parametrize("width", WIDTHS)
+def test_speech_keeps_its_length_and_its_level(rate, width):
+    audio = speech(_level(rate, width), rate, width)
+
+    assert (audio.sample_rate, audio.sample_width) == (16000, 2)
+    samples = _samples(audio.frame_data)
+    assert abs(len(samples) - 1600) <= 2
+    # the converter starts from silence, so the first samples rise to the level
+    assert all(abs(sample - 8192) <= 2 for sample in samples[10:])
+
+
+@pytest.mark.parametrize("size", [1, 7, 1000, 4096])
+@pytest.mark.parametrize("width", WIDTHS)
+def test_the_frames_of_a_stream_join_without_a_click(width, size):
+    """A frame can end in the middle of a sample: 4096 is not a multiple of 3."""
+    stream = _sweep(width)
+    converter = SpeechConverter(48000, width)
+    frames = [converter.convert(stream[start:start + size]) for start in range(0, len(stream), size)]
+    assert b"".join(frames) == SpeechConverter(48000, width).convert(stream)
+
+
+def test_a_sample_that_is_cut_off_is_left_out():
+    assert speech(_level(48000, 4) + b"\x01\x02\x03", 48000, 4).frame_data == speech(_level(48000, 4), 48000, 4).frame_data
+
+
+def test_audio_in_the_right_format_is_not_changed():
+    audio = b"RIFF and an odd number of bytes"
+    assert speech(audio, 16000, 2).frame_data == audio
+
+
+@pytest.mark.parametrize("rate", [*RATES, 16000.0])
+def test_a_rate_that_can_be_converted(rate):
+    assert can_convert(rate, 2)
+
+
+@pytest.mark.parametrize("rate, width", [
+    (7999, 2), (384001, 2), (0, 2), (-16000, 2), (44100.5, 2), (math.nan, 2), (math.inf, 2),
+    (None, 2), ("48000", 2), ([48000], 2), (16000, 0), (16000, 5), (16000, 2.5), (16000, None), (16000, "2"),
+], ids=str)
+def test_a_format_that_can_not_be_converted(rate, width):
+    assert not can_convert(rate, width)
+
+
+# --- the microphone stream --------------------------------------------------
+
+def _chunks(mic):
+    return [mic.queue.get_nowait() for _ in range(mic.queue.qsize())]
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+def test_no_chunk_of_a_converted_stream_is_too_short_for_the_vad(width):
+    stream = _sweep(width, 48000)
+    mic = FakeMicrophone()
+    for start in range(0, len(stream), 4096):
+        mic.put_audio(stream[start:start + 4096], 48000, width)
+
+    chunks = _chunks(mic)
+    assert min(map(len, chunks)) >= MIN_CHUNK
+    converted = SpeechConverter(48000, width).convert(stream)
+    assert b"".join(chunks) + mic.converted == converted
+
+
+def test_a_stream_in_the_right_format_keeps_its_frames():
+    mic = FakeMicrophone()
+    frames = [b"\x01\x02" * 10, b"\x03\x04" * 700]
+    for frame in frames:
+        mic.put_audio(frame, 16000, 2)
+    assert _chunks(mic) == frames
+
+
+def test_a_stream_can_change_its_format():
+    mic = FakeMicrophone()
+    mic.put_audio(_level(48000, 4, 0.01), 48000, 4)
+    mic.put_audio(_level(16000, 2, 0.1), 16000, 2)
+    assert abs(len(b"".join(_chunks(mic))) - 3520) <= 4  # 110 ms
+
+
+# --- the refusal ------------------------------------------------------------
 
 def _make_protocol():
     proto = object.__new__(AudioBinaryProtocol)
     proto.listeners = {}
+    proto.refused_streams = set()
     proto.plugins = MagicMock()
-    proto.plugins.stt.transcribe.return_value = [("garbage", 1.0)]
+    proto.plugins.stt.transcribe.return_value = [("hello", 1.0)]
     proto.hm_protocol = MagicMock()
     proto.transform_audio = lambda audio: (audio, {})
-    proto.transform_utterances = lambda utts, lang: (utts, {})
-    proto.metadata_transformers = MagicMock()
-    proto.metadata_transformers.transform = lambda ctx: ctx
     return proto
 
 
@@ -37,68 +129,37 @@ def _make_client():
     return client
 
 
-def _rejections(client):
-    return [m for m in client.sent
-            if m.msg_type == HiveMessageType.BUS
-            and m.payload.msg_type == "recognizer_loop:speech.recognition.unknown"]
+REFUSAL = ("recognizer_loop:speech.recognition.unknown",
+           {"error": "unsupported_audio_format", "sample_rate": 16000, "sample_width": 2})
 
 
-# --- the defect ------------------------------------------------------------
-
-def test_transcribe_request_with_unsupported_sample_rate_is_rejected():
-    proto = _make_protocol()
-    client = _make_client()
-
-    proto.handle_stt_transcribe_request(b"\x00" * 32, 44100, 2, "en-us", client)
-
-    assert not proto.plugins.stt.transcribe.called, (
-        "audio in an unsupported format was handed to the STT plugin")
-    assert _rejections(client), "the peer was not told its payload was rejected"
+def _answers(client):
+    assert all(m.msg_type == HiveMessageType.BUS for m in client.sent)
+    return [(m.payload.msg_type, m.payload.data) for m in client.sent]
 
 
-def test_transcribe_request_with_unsupported_sample_width_is_rejected():
-    proto = _make_protocol()
-    client = _make_client()
+@pytest.mark.parametrize("handler", ["handle_stt_transcribe_request", "handle_stt_handle_request"])
+@pytest.mark.parametrize("rate, width", [(1, 2), (48000, 5)])
+def test_a_request_in_a_format_that_can_not_be_converted_is_refused(handler, rate, width):
+    proto, client = _make_protocol(), _make_client()
 
-    proto.handle_stt_transcribe_request(b"\x00" * 32, 16000, 4, "en-us", client)
+    getattr(proto, handler)(b"\x00" * 32, rate, width, "en-us", client)
 
+    assert _answers(client) == [REFUSAL]
     assert not proto.plugins.stt.transcribe.called
-    assert _rejections(client)
+    assert not proto.hm_protocol.handle_inject_agent_msg.called
 
 
-def test_handle_request_with_unsupported_sample_rate_is_rejected():
-    proto = _make_protocol()
-    client = _make_client()
+def test_a_stream_is_refused_once_and_can_go_on_in_another_format():
+    proto, client = _make_protocol(), _make_client()
+    mic = FakeMicrophone()
+    proto.listeners = {client.peer: MagicMock(mic=mic)}
 
-    proto.handle_stt_handle_request(b"\x00" * 32, 8000, 2, "en-us", client)
+    for _ in range(3):
+        proto.handle_microphone_input(b"\x00" * 4096, 48000, 5, client)
+    assert _answers(client) == [REFUSAL]
+    assert _chunks(mic) == []
 
-    assert not proto.plugins.stt.transcribe.called
-    assert not proto.hm_protocol.handle_inject_agent_msg.called, (
-        "a transcript of misinterpreted bytes was injected into the agent")
-    assert _rejections(client)
-
-
-# --- positive controls -----------------------------------------------------
-
-def test_transcribe_request_in_the_default_format_still_works():
-    proto = _make_protocol()
-    client = _make_client()
-
-    proto.handle_stt_transcribe_request(b"\x00" * 32, 16000, 2, "en-us", client)
-    proto._stt_worker().join()  # the STT runs off the transport thread
-
-    assert proto.plugins.stt.transcribe.called
-    replies = [m for m in client.sent
-               if m.payload.msg_type == "recognizer_loop:transcribe.response"]
-    assert len(replies) == 1
-
-
-def test_handle_request_in_the_default_format_still_reaches_the_agent():
-    proto = _make_protocol()
-    client = _make_client()
-
-    proto.handle_stt_handle_request(b"\x00" * 32, 16000, 2, "en-us", client)
-    proto._stt_worker().join()  # the STT runs off the transport thread
-
-    assert proto.plugins.stt.transcribe.called
-    assert proto.hm_protocol.handle_inject_agent_msg.called
+    proto.handle_microphone_input(_level(48000, 2), 48000, 2, client)
+    assert _answers(client) == [REFUSAL]
+    assert abs(len(b"".join(_chunks(mic))) - 3200) <= 4

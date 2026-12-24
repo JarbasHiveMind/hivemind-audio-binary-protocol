@@ -25,6 +25,7 @@ and the reference satellite
 - Package module: `hivemind_audio_binary_protocol/` (`protocol.py` is the entry-point
   target, `tts_handler.py` holds the TTS prefetch behind `AudioBinaryProtocol.tts_handler`,
   `asr_handler.py` holds the binary STT thread behind `AudioBinaryProtocol.asr_handler`,
+  `audio_format.py` converts a satellite's speech to the format that the plugins get,
   `transformers.py` holds the audio transformer glue). Tests live in `tests/`
   (`tests/test_audio_format.py` unit tests, `tests/e2e/` runs an in-process HiveMind
   topology via `hivescope`) — do not create a second test directory.

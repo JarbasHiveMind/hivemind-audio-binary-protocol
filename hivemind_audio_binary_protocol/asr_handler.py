@@ -18,6 +18,8 @@ from ovos_bus_client.message import Message
 from ovos_plugin_manager.utils.audio import AudioData
 from ovos_utils.log import LOG
 
+from hivemind_audio_binary_protocol.audio_format import speech
+
 
 #: Binary STT requests waiting for the STT thread. When this many wait, the
 #: transport thread that delivers the next one blocks until one is taken, as
@@ -85,7 +87,7 @@ class ASRHost:
     metadata_transformers: Any  # ``.transform(context)``
 
     def accepts_audio_format(self, sample_rate: int, sample_width: int, client: HiveMindClientConnection) -> bool:
-        """True when the stated format can be processed; otherwise the peer was told and this is False."""
+        """True when the stated format can be converted; otherwise the peer was told and this is False."""
         raise NotImplementedError
 
     def transform_audio(self, audio: AudioData) -> Tuple[AudioData, Dict[str, Any]]:
@@ -161,7 +163,7 @@ class ASRHandler:
         here: the transcription runs on the STT thread (``run``), so the
         transport keeps serving every connection meanwhile.
 
-        Construct an AudioData object from the provided bytes, run the configured STT engine,
+        Convert the audio to the format that the STT engine gets, run the engine,
         and emit a "recognizer_loop:transcribe.response" message containing the transcriptions
         and language to the specified client. An STT failure answers with no
         transcriptions and ``"error": "stt_failed"``.
@@ -196,7 +198,7 @@ class ASRHandler:
     def _transcribe_and_reply(self, bin_data: bytes, sample_rate: int, sample_width: int, answer: Dict[str, str],
                               client: HiveMindClientConnection) -> None:
         """The STT thread's half of ``handle_transcribe_request``."""
-        audio = AudioData(bin_data, sample_rate, sample_width)
+        audio = speech(bin_data, sample_rate, sample_width)
         audio, context = self.host.transform_audio(audio)
         lang = answer["lang"] = answer["lang"] or context.get("stt_lang") or self.host.plugins.stt.lang
         tx = words(self.host.plugins.stt.transcribe(audio, lang))
@@ -242,7 +244,7 @@ class ASRHandler:
                                client: HiveMindClientConnection) -> None:
         """The STT thread's half of ``handle_handle_request``."""
         host = self.host
-        audio = AudioData(bin_data, sample_rate, sample_width)
+        audio = speech(bin_data, sample_rate, sample_width)
         audio, audio_context = host.transform_audio(audio)
         lang = lang or audio_context.get("stt_lang") or host.plugins.stt.lang
         tx = words(host.plugins.stt.transcribe(audio, lang))

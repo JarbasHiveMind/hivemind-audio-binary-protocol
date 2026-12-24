@@ -31,6 +31,8 @@ from ovos_utils.fakebus import FakeBus
 from ovos_utils.log import LOG
 
 from hivemind_audio_binary_protocol.asr_handler import words, ASRHandler, SerialWorker, STT_MAX_PENDING  # noqa: F401
+from hivemind_audio_binary_protocol.audio_format import (SAMPLE_RATE, SAMPLE_WIDTH, SpeechConverter,
+                                                         can_convert, speech)
 from hivemind_audio_binary_protocol.tts_handler import TTSHandler
 from hivemind_audio_binary_protocol.transformers import (AudioTransformersService,
                                                          DialogTransformersService,
@@ -39,16 +41,9 @@ from hivemind_audio_binary_protocol.transformers import (AudioTransformersServic
                                                          UtteranceTransformersService)
 
 
-# The only audio format this node can process: the HIVEMIND-AUDIO-1 §2
-# default, signed 16-bit PCM at 16 kHz. There is no resampling step here, so
-# a payload that states anything else is rejected rather than misread (§2).
-SAMPLE_RATE = 16000
-SAMPLE_WIDTH = 2
-
-
-def _is_supported_audio_format(sample_rate: int, sample_width: int) -> bool:
-    return sample_rate == SAMPLE_RATE and sample_width == SAMPLE_WIDTH
-
+#: The shortest chunk of converted audio that a listener gets, in bytes: 32 ms.
+#: The WebRTC VAD hears nothing in a chunk of less than 30 ms.
+MIN_CHUNK = 1024
 
 #: Makes the lazily created helpers once.
 _HANDLER_LOCK = threading.Lock()
@@ -150,12 +145,34 @@ class FakeMicrophone(Microphone):
     sample_width: int = SAMPLE_WIDTH
     sample_channels: int = 1
     chunk_size: int = 4096
+    converter: SpeechConverter = field(default_factory=SpeechConverter)
+    converted: bytes = b""  # audio that is too short for a chunk
 
     def start(self) -> None:
         """
         Start the microphone
         """
         self._is_running = True
+
+    def put_audio(self, frame: bytes, sample_rate: int, sample_width: int) -> None:
+        """
+        Convert a frame of the satellite's stream to the format of this microphone and enqueue it.
+
+        A frame can become too short for a VAD plugin when it is converted, so
+        converted audio waits until it fills ``MIN_CHUNK``. A frame that has the
+        format of this microphone is enqueued as it is.
+
+        Args:
+            frame: The samples as the satellite sent them.
+            sample_rate: The sample rate that the satellite stated.
+            sample_width: The sample width that the satellite stated, in bytes.
+        """
+        if self.converter.format != (sample_rate, sample_width):
+            self.converter = SpeechConverter(sample_rate, sample_width)
+        self.converted += self.converter.convert(frame)
+        if len(self.converted) >= MIN_CHUNK or self.converter.is_identity:
+            self.put_chunk(self.converted)
+            self.converted = b""
 
     def put_chunk(self, chunk: bytes) -> None:
         """
@@ -231,7 +248,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
     hm_protocol: Optional['AudioReceiverProtocol'] = None
     callbacks: Optional[ClientCallbacks] = None
     listeners = {}
-    # peers currently streaming RAW_AUDIO in a format we can not process; they
+    # peers currently streaming RAW_AUDIO in a format we can not convert; they
     # are told once, not once per chunk (AUDIO-1 §2 — a raw stream is
     # continuous, so a per-chunk refusal would flood the peer)
     refused_streams = set()
@@ -511,9 +528,9 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         wav_data = pybase64.b64decode(message.data["audio"])
         LOG.debug(f"b64 decoding took: {time.monotonic() - s} seconds")
 
-        audio = AudioData(wav_data,
-                          message.data.get("sample_rate", SAMPLE_RATE),
-                          message.data.get("sample_width", SAMPLE_WIDTH))
+        audio = speech(wav_data,
+                       message.data.get("sample_rate", SAMPLE_RATE),
+                       message.data.get("sample_width", SAMPLE_WIDTH))
         audio, context = self.transform_audio(audio)
         lang = self._b64_request_lang(message) or context.get("stt_lang") or self.plugins.stt.lang
         if answer is not None:
@@ -533,13 +550,12 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             client.send(HiveMessage(HiveMessageType.BUS, payload=answer))
 
     def _b64_format_error(self, message: Message) -> Optional[Dict[str, Any]]:
-        """The error fields for a stated audio format that cannot be processed, else None."""
+        """The error fields for a stated audio format that cannot be converted, else None."""
         sample_rate = message.data.get("sample_rate", SAMPLE_RATE)
         sample_width = message.data.get("sample_width", SAMPLE_WIDTH)
-        if _is_supported_audio_format(sample_rate, sample_width):
+        if can_convert(sample_rate, sample_width):
             return None
-        LOG.error(f"Rejecting b64 audio: unsupported format ({sample_rate}, {sample_width}), "
-                  f"expected: ({SAMPLE_RATE}, {SAMPLE_WIDTH})")
+        LOG.error(f"Rejecting b64 audio: cannot convert the format ({sample_rate}, {sample_width})")
         return {"error": "unsupported_audio_format",
                 "sample_rate": SAMPLE_RATE, "sample_width": SAMPLE_WIDTH}
 
@@ -555,7 +571,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             sample_width (int): Sample width of the audio.
             client (HiveMindClientConnection): Connection object for the client sending the data.
         """
-        if not _is_supported_audio_format(sample_rate, sample_width):
+        if not can_convert(sample_rate, sample_width):
             # AUDIO-1 §2: refuse the stream instead of dropping it in silence.
             # There is no in-band format negotiation in a raw stream, so a peer
             # that is never told keeps sending into a void.
@@ -568,19 +584,18 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         if client.peer not in self.listeners:
             self.add_listener(client)
         m: FakeMicrophone = self.listeners[client.peer].mic
-        m.put_chunk(bin_data)
+        m.put_audio(bin_data, sample_rate, sample_width)
 
     def _reject_audio_format(self, sample_rate: int, sample_width: int,
                              client: HiveMindClientConnection) -> None:
-        """Refuse an audio payload whose stated format this node can not process.
+        """Refuse an audio payload whose stated format this node can not convert.
 
         HIVEMIND-AUDIO-1 §2: reject rather than misread the bytes. Transcribing
         them anyway gives the peer a plausible but wrong transcript, which is
         worse than an explicit failure.
         """
-        LOG.error(f"Rejecting audio from {client.peer}: unsupported format "
-                  f"({sample_rate}, {sample_width}), "
-                  f"expected: ({SAMPLE_RATE}, {SAMPLE_WIDTH})")
+        LOG.error(f"Rejecting audio from {client.peer}: cannot convert the format "
+                  f"({sample_rate}, {sample_width})")
         m = Message("recognizer_loop:speech.recognition.unknown",
                     {"error": "unsupported_audio_format",
                      "sample_rate": SAMPLE_RATE, "sample_width": SAMPLE_WIDTH})
@@ -599,7 +614,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
 
     def accepts_audio_format(self, sample_rate: int, sample_width: int,
                              client: HiveMindClientConnection) -> bool:
-        """Check a binary payload's stated format; refuse the peer's request when this node can not process it.
+        """Check a binary payload's stated format; refuse the peer's request when this node can not convert it.
 
         Args:
             sample_rate: The stated sample rate.
@@ -609,7 +624,7 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         Returns:
             bool: True when the audio may be transcribed.
         """
-        if _is_supported_audio_format(sample_rate, sample_width):
+        if can_convert(sample_rate, sample_width):
             return True
         self._reject_audio_format(sample_rate, sample_width, client)
         return False

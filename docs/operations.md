@@ -33,18 +33,18 @@ All WakeWord, STT, and TTS processing runs on the hub.
 
 ## Audio format
 
-The hub's `FakeMicrophone` expects:
-- Sample rate: 16 000 Hz
-- Sample width: 2 bytes (16-bit PCM)
-- Channels: 1 (mono)
+A satellite can record at any sample rate from 8000 Hz to 384000 Hz, with 8, 16, 24 or
+32 bits for each sample. The server converts the speech to 16 kHz and 16 bits. The audio
+must be mono, and the satellite must state its rate and its width.
 
-Configure the satellite's microphone to match. Audio with a different rate or width is
-not converted: the frame is dropped and the client is told, with a
-`recognizer_loop:speech.recognition.unknown` message carrying
-`{"error": "unsupported_audio_format", "sample_rate": 16000, "sample_width": 2}`.
-A continuous microphone stream gets that refusal once per peer, not once per chunk, so
-the log shows one error per offending satellite for that path. One-shot STT requests are
-refused per request, so a client retrying in a loop does log repeatedly.
+16 kHz and 16 bits is the best choice when the microphone supports it: the server has
+nothing to convert, and the stream needs less bandwidth. At 48 kHz it needs three times
+as much.
+
+Speech in a format that the server can not convert is refused. The log of hivemind-core
+then has a line `Rejecting audio from <satellite>: cannot convert the format (<rate>, <width>)`,
+or `Rejecting b64 audio: ...` for a base64 message. [Audio format](audio_flow.md#audio-format)
+has the exact limits and the answer that the satellite gets.
 
 ## Access key requirements
 

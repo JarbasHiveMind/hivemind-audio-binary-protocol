@@ -62,24 +62,43 @@ listeners to avoid loading the same model once per satellite.
 ABC. It exposes a `queue: Queue[Optional[bytes]]` — callers put raw PCM chunks in,
 `SimpleListener` reads them via `read_chunk()`.
 
-Default audio format expected:
-- Sample rate: 16 000 Hz
-- Sample width: 2 bytes (16-bit PCM)
-- Channels: 1 (mono)
+`FakeMicrophone` converts the stream to the format of the plugins, see
+[Audio format](#audio-format). Each satellite has its own converter, because the
+converter keeps its state between two frames. Converted audio goes to the listener in
+chunks of 32 ms or more, because the WebRTC VAD hears nothing in a chunk of less than
+30 ms. A frame that has the format of the plugins goes to the listener as it is.
 
-If the satellite sends a different format (different sample rate or width), the frame is
-dropped and the client gets a `recognizer_loop:speech.recognition.unknown` BUS message
-with `{"error": "unsupported_audio_format", "sample_rate": 16000, "sample_width": 2}`.
-For a continuous microphone stream the refusal is sent once per peer, not once per chunk,
-and the peer is cleared again as soon as it sends a supported frame. Sample rate
-conversion is not implemented, so configure the satellite to match the hub's format.
+## Audio format
+
+The STT, VAD, wake word and audio transformer plugins get mono signed 16-bit PCM at
+16 kHz. The server converts speech in another format on every path: the microphone
+stream, the two STT requests and the base64 messages.
+
+The satellite states its format in `sample_rate` (Hz) and `sample_width` (bytes for each
+sample). For a binary frame, the two fields are in the metadata. For a base64 message,
+they are in the data. Without them the server reads the audio as 16000 Hz and 2 bytes.
+
+| Property | Accepted |
+|---|---|
+| `sample_rate` | 8000 to 384000, a whole number |
+| `sample_width` | 1 (unsigned), 2, 3 or 4 (signed, little-endian) |
+| Channels | 1. No field states the channels, so mix stereo to mono before you send it. |
+| Container | None. The server does not read a WAV header, so send only the samples. |
+
+The server can not convert another format, and refuses it. The satellite gets
+`recognizer_loop:speech.recognition.unknown` with
+`{"error": "unsupported_audio_format", "sample_rate": 16000, "sample_width": 2}`. The two
+numbers are a format that the server accepts, not the format that it got. A
+`recognizer_loop:b64_transcribe` request gets those fields in its response, with
+`"transcriptions": []`, and no other message. A microphone stream is refused once, not
+once for each frame, and goes on when the satellite sends a format that can be converted.
 
 ## STT transcription request (one-shot mode)
 
 The satellite sends a single binary frame tagged as an STT request, with or without
 a language code (see [STT language](#stt-language)). The server:
 
-1. Constructs an `AudioData` object from the raw bytes.
+1. Converts the audio to 16 kHz and 16 bits, see [Audio format](#audio-format).
 2. Runs `stt.transcribe(audio, lang)`.
 3. Sends `recognizer_loop:transcribe.response` back to the same client with the
    transcription list and language.
@@ -143,11 +162,8 @@ a word is not sent to the agent.
 | `speak:synth` | `speak:synth.error` with `utterance` | |
 | `speak:b64_audio` | `speak:b64_audio.response`, the data of the request and `"audio": null` | |
 
-A sample rate or width that the plugin cannot process gets
-`recognizer_loop:speech.recognition.unknown` with
-`"error": "unsupported_audio_format"`, `"sample_rate": 16000` and
-`"sample_width": 2`. A `recognizer_loop:b64_transcribe` request gets those fields
-in its response, with `"transcriptions": []`, and no other message.
+A sample rate or width that the server can not convert gets
+`"error": "unsupported_audio_format"`, see [Audio format](#audio-format).
 
 A `speak:synth` or `speak:b64_audio` request whose TTS writes an empty file fails.
 
@@ -195,7 +211,7 @@ a bus message.
 A client can also send `recognizer_loop:b64_audio` as a regular BUS message
 (not a binary frame). The plugin handles this via `handle_audio_b64()`:
 
-1. Decodes the Base64 audio.
+1. Decodes the Base64 audio and converts it, see [Audio format](#audio-format).
 2. Transcribes via STT.
 3. Runs utterance transformers.
 4. Emits `recognizer_loop:utterance` on the agent bus.

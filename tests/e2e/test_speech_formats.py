@@ -102,14 +102,11 @@ def wait_for(condition, seconds=10):
         time.sleep(0.02)
 
 
-XFAIL = pytest.mark.xfail(strict=True, raises=AssertionError, reason="hivemind-audio-binary-protocol#83")
-
-
 @pytest.mark.parametrize("path", ["transcribe", "handle", "b64_transcribe", "b64_audio", "microphone"])
 @pytest.mark.parametrize("formats", [
     ((16000, 2), (16000, 2)),
-    pytest.param(((44100, 2), (48000, 2)), marks=XFAIL),
-    pytest.param(((48000, 4), (8000, 1)), marks=XFAIL),
+    ((44100, 2), (48000, 2)),
+    ((48000, 4), (8000, 1)),
 ], ids=str)
 def test_each_satellite_is_heard_in_its_own_format(mesh, path, formats):
     (first, second), utterances = mesh
