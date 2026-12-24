@@ -79,6 +79,9 @@ This plugin handles three binary audio flows:
 | STT transcription | Raw PCM audio | `recognizer_loop:transcribe.response` | Client wants a transcription without triggering skills. |
 | STT handle | Raw PCM audio | Triggers `recognizer_loop:utterance` on the bus | Client wants the hub to handle the utterance. |
 
+The server converts mono speech of another sample rate or width to 16 kHz and 16 bits. See
+[Audio format](docs/audio_flow.md#audio-format).
+
 The bus triggers TTS (`speak:synth` or `speak:b64_audio`) and returns binary WAV audio
 or a Base64-encoded string to the client.
 

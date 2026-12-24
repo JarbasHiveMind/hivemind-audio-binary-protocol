@@ -33,18 +33,26 @@ All WakeWord, STT, and TTS processing runs on the hub.
 
 ## Audio format
 
-The hub's `FakeMicrophone` expects:
-- Sample rate: 16 000 Hz
-- Sample width: 2 bytes (16-bit PCM)
-- Channels: 1 (mono)
+A satellite can record at any sample rate from 8000 Hz to 384000 Hz, with 8, 16, 24 or
+32 bits for each sample, in mono. The server converts the speech to 16 kHz and 16 bits and
+needs no setting for it.
 
-Configure the satellite's microphone to match. Audio with a different rate or width is
-not converted: the frame is dropped and the client is told, with a
-`recognizer_loop:speech.recognition.unknown` message carrying
-`{"error": "unsupported_audio_format", "sample_rate": 16000, "sample_width": 2}`.
-A continuous microphone stream gets that refusal once per peer, not once per chunk, so
-the log shows one error per offending satellite for that path. One-shot STT requests are
-refused per request, so a client retrying in a loop does log repeatedly.
+The satellite must state its rate and its width with the audio. hivemind-mic-satellite and
+HiveMind-voice-relay send the two values of their microphone plugin. When a satellite does
+not state them, the server reads the audio as 16 kHz and 16 bits, and the transcription of
+other audio is wrong. Stereo, float samples and a WAV header also give a wrong
+transcription, with no error in the log. Compare the settings of the satellite with
+[Audio format](audio_flow.md#audio-format) when its transcriptions are always wrong.
+
+16 kHz and 16 bits is the best choice when the microphone supports it: the server has
+nothing to convert, and the stream needs the least bandwidth. 48 kHz needs three times as
+much with 16 bits, and 4.5 times with 24 bits.
+
+A satellite that states a rate or a width outside these limits gets the error
+`unsupported_audio_format`. The log of hivemind-core then has the line
+`Rejecting audio from <satellite>: cannot convert the format (<Hz>, <bytes>)`, or
+`Rejecting b64 audio: ...` for a base64 message. [Audio format](audio_flow.md#audio-format)
+has the exact limits and the remedy.
 
 ## Access key requirements
 

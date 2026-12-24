@@ -129,7 +129,8 @@ def test_a_b64_request_that_cannot_be_read_injects_nothing(audio_topology, data)
     assert _utterances(master) is None
 
 
-@pytest.mark.parametrize("wrong", [{"sample_rate": 8000}, {"sample_width": 4}], ids=str)
+@pytest.mark.parametrize("wrong", [{"sample_rate": 1}, {"sample_rate": "48000"}, {"sample_rate": None}, {"sample_width": 5}],
+                         ids=str)
 def test_b64_audio_in_an_unsupported_format(audio_topology, wrong):
     _, master, satellite, _, stt = audio_topology
     heard = _listen(satellite, UNKNOWN)
@@ -146,7 +147,7 @@ def test_b64_transcribe_in_an_unsupported_format(audio_topology):
     heard = _listen(satellite, UNKNOWN, B64_TRANSCRIBE)
 
     satellite.send(Message("recognizer_loop:b64_transcribe",
-                           {"audio": B64, "sample_rate": 8000, "lang": "en-us"}))
+                           {"audio": B64, "sample_rate": 1, "lang": "en-us"}))
 
     assert _wait(heard) == [(B64_TRANSCRIBE, {"lang": "en-US", "transcriptions": [], **UNSUPPORTED})]
     assert stt.transcribed == []

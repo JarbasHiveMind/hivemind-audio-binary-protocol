@@ -8,7 +8,7 @@ OLDEST chunk on overflow rather than the newest.
 
 C2 — transcribe_b64_audio used to hand whatever sample_rate/sample_width the
 peer declared straight to the STT plugin, unlike the binary STT paths which
-reject an unsupported format via _is_supported_audio_format.
+reject a format that can not be converted.
 
 C3 — transcribe_b64_audio used to call pybase64.b64decode with no error
 handling: a malformed/truncated blob raised binascii.Error before any reply
@@ -83,7 +83,7 @@ def test_fake_microphone_stop_still_poisons_with_none():
 def test_b64_audio_rejects_unsupported_format():
     proto = _make_protocol()
     message = Message("recognizer_loop:b64_audio",
-                       {"audio": "aGVsbG8gd29ybGQ=", "sample_rate": 8000, "sample_width": 2})
+                       {"audio": "aGVsbG8gd29ybGQ=", "sample_rate": 1, "sample_width": 2})
 
     proto.handle_audio_b64(message)
 
