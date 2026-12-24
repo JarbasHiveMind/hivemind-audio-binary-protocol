@@ -30,6 +30,7 @@ from ovos_simple_listener import SimpleListener, ListenerCallbacks
 from ovos_utils.fakebus import FakeBus
 from ovos_utils.log import LOG
 
+from hivemind_audio_binary_protocol.agent_requests import AgentRequests
 from hivemind_audio_binary_protocol.asr_handler import words, ASRHandler, SerialWorker, STT_MAX_PENDING  # noqa: F401
 from hivemind_audio_binary_protocol.tts_handler import TTSHandler
 from hivemind_audio_binary_protocol.transformers import (AudioTransformersService,
@@ -324,7 +325,9 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
 
             self.callbacks.on_disconnect = wrapper
 
-        # agent protocol payloads with binary audio results
+        # agent protocol payloads with binary audio results. The agent can send
+        # them too, and a hivemind-core that does not call
+        # ``handle_agent_message`` sends the ones of the clients here
         self.agent_protocol.bus.on("recognizer_loop:b64_audio", self.handle_audio_b64)
         self.agent_protocol.bus.on("recognizer_loop:b64_transcribe", self.handle_transcribe_b64)
         self.agent_protocol.bus.on("speak:b64_audio", self.handle_speak_b64)
@@ -644,6 +647,29 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         """
         self.asr_handler.handle_handle_request(bin_data, sample_rate, sample_width, lang, client)
 
+    @property
+    def agent_requests(self) -> AgentRequests:
+        """The helper that runs the audio requests that hivemind-core offers, made on first use."""
+        helper = self.__dict__.get("_agent_requests")
+        if helper is None:
+            with _HANDLER_LOCK:
+                helper = self.__dict__.get("_agent_requests")
+                if helper is None:
+                    helper = self.__dict__["_agent_requests"] = AgentRequests(self)
+        return helper
+
+    def handle_agent_message(self, message: Message, client: HiveMindClientConnection) -> bool:
+        """Take the audio requests of a client, so that hivemind-core does not emit them on the agent bus.
+
+        Args:
+            message: A message of ``client`` that the policies admitted.
+            client: The connection that sent it.
+
+        Returns:
+            bool: True for an audio request, which runs on a thread of this plugin.
+        """
+        return self.agent_requests.take(message, client)
+
     def handle_audio_b64(self, message: Message):
         error = self._b64_format_error(message)
         if error:
@@ -667,7 +693,18 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         msg: Message = message.forward("recognizer_loop:utterance",
                                        {"utterances": utterances, "lang": lang})
         msg.context.update(context)
-        self.hm_protocol.agent_protocol.bus.emit(msg)
+        client = self.hm_protocol.clients.get(message.context.get("source"))
+        if client is None:
+            self.hm_protocol.agent_protocol.bus.emit(msg)
+            return
+        try:
+            bus = self.hm_protocol.get_bus(client)
+        except ConnectionError as e:
+            LOG.error(f"can not give the utterance of {client.peer} to the agent: {e}")
+            self._answer(message, message.reply("recognizer_loop:speech.recognition.unknown",
+                                                {"error": "backend_unavailable"}))
+            return
+        bus.emit(msg)
 
     def handle_transcribe_b64(self, message: Message):
         source = message.context.get("source")
@@ -711,7 +748,10 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         utterance = message.data["utterance"]
 
         try:
-            message.data["utterance"], context = self.transform_dialogs(utterance, lang)
+            transformed, context = self.transform_dialogs(utterance, lang)
+            # a copy: hivemind-core still reads the message that it offered
+            message = Message(message.msg_type, {**message.data, "utterance": transformed},
+                              message.context)
             wav = self.get_tts(message)
             with open(wav, "rb") as f:
                 bin_data = f.read()
