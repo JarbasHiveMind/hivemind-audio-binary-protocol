@@ -233,6 +233,78 @@ def test_speech_while_the_agent_bus_is_down_is_answered(audio_topology):
     assert [m.data for m in heard] == [{"error": "backend_unavailable"}]
 
 
+@pytest.mark.parametrize("request_type, data", [
+    ("recognizer_loop:b64_transcribe", AUDIO), ("recognizer_loop:b64_audio", {"audio": "a"}),
+    ("speak:b64_audio", {"utterance": "hi"}), ("speak:synth", {"utterance": "hi"})])
+def test_answers_stay_with_the_connection_that_asked(audio_topology, request_type, data):
+    """The next connection can have the same peer name."""
+    _, master, satellite, plugin, stt = audio_topology
+    blocked = _Blocked(stt)
+    speaking = threading.Event()
+
+    def synthesize(message):
+        speaking.set()
+        assert blocked.go_on.wait(20)
+        raise RuntimeError("no audio")
+
+    with mock.patch.object(plugin, "get_tts", side_effect=synthesize):
+        satellite.send(Message("recognizer_loop:b64_transcribe", AUDIO))
+        satellite.send(Message("speak:b64_audio", {"utterance": "hi"}))
+        assert blocked.started.wait(10) and speaking.wait(10)
+        satellite.send(Message(request_type, data))
+        first = master.hm_protocol.clients[satellite.peer]
+        second = mock.Mock(peer=satellite.peer)
+        with mock.patch.dict(master.hm_protocol.clients, {satellite.peer: second}), \
+                mock.patch.object(first, "send") as send:
+            blocked.go_on.set()
+            _finish()
+
+    second.send.assert_not_called()
+    send.assert_not_called()
+
+
+def _speech_after_a_disconnect(topology, bus, api_key):
+    """The utterances on ``bus``, for a client that left while its speech ran and waited."""
+    _, master, satellite, _, stt = topology
+    blocked = _Blocked(stt)
+    connection = master.hm_protocol.clients[satellite.peer]
+    satellite.send(Message("recognizer_loop:b64_audio", AUDIO))
+    assert blocked.started.wait(10)
+    satellite.send(Message("recognizer_loop:b64_audio", AUDIO))
+    satellite.disconnect()
+
+    with mock.patch.object(master.agent_protocol, "get_bus", return_value=bus) as get_bus, \
+            mock.patch.object(connection, "resolve_user",
+                              return_value=mock.Mock(api_key=api_key or connection.key)):
+        blocked.go_on.set()
+        _finish()
+
+    assert all(c.args == (connection,) for c in get_bus.call_args_list)
+    assert _utterances(master) == []  # the shared bus
+    return [c.args[0].data["utterances"] for c in bus.emit.call_args_list
+            if c.args[0].msg_type == UTTERANCE]
+
+
+def test_speech_of_a_client_that_left_goes_to_the_bus_of_that_client(audio_topology):
+    assert _speech_after_a_disconnect(audio_topology, mock.Mock(), None) == [["hello world"]] * 2
+
+
+def test_speech_of_a_revoked_client_is_no_command(audio_topology):
+    assert _speech_after_a_disconnect(audio_topology, mock.Mock(), "revoked") == []
+
+
+def test_a_plugin_that_exits_does_not_end_the_queue(audio_topology):
+    _, _, satellite, plugin, _ = audio_topology
+    heard = _listen(satellite, TTS_ANSWER)
+
+    with mock.patch.object(plugin, "get_b64_tts", side_effect=[SystemExit(1), "x"]):
+        satellite.send(Message("speak:b64_audio", {"utterance": "one"}))
+        satellite.send(Message("speak:b64_audio", {"utterance": "two"}))
+        _wait_for(lambda: heard)
+
+    assert [m.data["utterance"] for m in heard] == ["two"]
+
+
 def test_the_plugin_still_answers_on_the_agent_bus(audio_topology):
     """A hivemind-core that does not offer messages emits them there."""
     _, master, satellite, plugin, _ = audio_topology
