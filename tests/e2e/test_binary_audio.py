@@ -232,9 +232,10 @@ class TestBinarySTT:
 
 class TestBase64Audio:
 
-    def test_b64_transcribe_reaches_agent_bus(self, audio_topology):
-        """recognizer_loop:b64_transcribe is injected onto the master agent bus."""
+    def test_b64_transcribe_reaches_the_stt_plugin(self, audio_topology):
+        """The plugin transcribes the exact bytes, and the agent bus gets no request."""
         _, master, satellite, protocol, stt = audio_topology
+        event, _ = _wait_satellite_bus(satellite, "recognizer_loop:b64_transcribe.response")
 
         pcm = make_pcm_bytes(2000)
         b64_audio = base64.b64encode(pcm).decode("utf-8")
@@ -242,9 +243,10 @@ class TestBase64Audio:
             "audio": b64_audio, "lang": "en-us",
             "sample_rate": 16000, "sample_width": 2,
         }))
-        time.sleep(0.2)
+        assert event.wait(timeout=5.0), "no b64_transcribe.response delivered to satellite"
 
-        master.agent_protocol.assert_injected("recognizer_loop:b64_transcribe")
+        assert "recognizer_loop:b64_transcribe" not in [
+            m.msg_type for m in master.agent_protocol.injected]
         # the handler base64-decodes and runs STT on the exact bytes
         assert pcm in stt.transcribed, (
             "b64 STT payload not decoded to PCM before transcribe")
