@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.3.3a1](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/tree/2.3.3a1) (2026-12-24)
+
+[Full Changelog](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/compare/2.3.2a1...2.3.3a1)
+
+**Merged pull requests:**
+
+- fix: answer a speech request with the specification name only once [\#88](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/pull/88) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [2.3.2a1](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/tree/2.3.2a1) (2026-12-24)
 
 [Full Changelog](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/compare/2.3.1a1...2.3.2a1)
