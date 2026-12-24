@@ -212,10 +212,16 @@ full OVOS runs on the same bus.
 
 - The requests run on a thread of the plugin (`AgentRequests` in `agent_requests.py`). The
   transport does not wait for them.
-- The requests of one client run one at a time, in the order they came. The clients do not
-  wait for each other, except that one of these requests at a time uses the STT plugin.
-- At most eight requests of one client wait. The next one gets the failure answer of its
-  type at once.
+- The transcription requests of one client run one at a time, in the order they came. The
+  speech requests of one client do the same, on a second thread. So what the user says does
+  not wait for the synthesis of a long answer.
+- The clients do not wait for each other, except that one of these requests at a time uses
+  the STT plugin.
+- The requests that wait can use 16 MiB for each client and each of the two threads. A request over this limit gets the
+  failure answer of its type at once. The number of requests has no limit, because a
+  long answer is one speech request for each sentence.
+- When a client disconnects, its waiting requests are dropped. Only
+  `recognizer_loop:b64_audio` still runs.
 - The order holds between the requests. A message for the agent that a client sends after
   `recognizer_loop:b64_audio` can reach the agent before the utterance. Use the binary STT
   handle request when the order matters.

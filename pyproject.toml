@@ -14,6 +14,8 @@ dynamic = ["version"]
 dependencies = [
     "ovos-simple-listener",
     "hivemind_bus_client>=1.0.0a1",
+    # 0.12.0a1 added BinaryDataHandlerProtocol.handle_agent_message
+    "hivemind-plugin-manager>=0.12.0a1",
     "ovos-plugin-manager>=2.10.0a1",
     "click",
 ]

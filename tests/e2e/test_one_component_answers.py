@@ -39,11 +39,9 @@ def _wait_for(condition, seconds=10.0):
     assert condition()
 
 
-def _finish(satellite):
+def _finish():
     """Wait until the plugin ran every request, so a second answer is not missed."""
-    satellite.send(Message("speak:synth", {"utterance": "last", "lang": "en-us"}))
-    _wait_for(lambda: [r for r in satellite.recorder.snapshot()
-                       if r.direction == "in" and r.msg_type == "bin"])
+    _wait_for(lambda: "agent-requests" not in [t.name for t in threading.enumerate()])
 
 
 def _listen(satellite, *types):
@@ -76,7 +74,7 @@ def test_a_transcription_request_has_one_answer(audio_topology, ovos_services):
     heard = _listen(satellite, STT_ANSWER)
 
     satellite.send(Message("recognizer_loop:b64_transcribe", AUDIO))
-    _finish(satellite)
+    _finish()
 
     assert [m.data["transcriptions"] for m in heard] == [[["hello world", 0.99]]]
 
@@ -85,7 +83,7 @@ def test_a_speech_request_has_one_utterance(audio_topology, ovos_services):
     _, master, satellite, _, _ = audio_topology
 
     satellite.send(Message("recognizer_loop:b64_audio", AUDIO))
-    _finish(satellite)
+    _finish()
 
     assert _utterances(master) == [["hello world"]]
 
@@ -95,25 +93,25 @@ def test_a_synthesis_request_has_one_answer(audio_topology, ovos_services):
     heard = _listen(satellite, TTS_ANSWER)
 
     satellite.send(Message("speak:b64_audio", {"utterance": "hi", "lang": "en-us"}))
-    _finish(satellite)
+    _finish()
 
     answer, = heard
     assert base64.b64decode(answer.data["audio"]).startswith(b"RIFF")
 
 
-def test_the_requests_of_one_client_keep_their_order(audio_topology):
-    _, _, satellite, _, stt = audio_topology
-    blocked = _Blocked(stt)
-    heard = _listen(satellite, STT_ANSWER, TTS_ANSWER)
+def test_what_the_user_says_does_not_wait_for_a_long_answer(audio_topology):
+    _, master, satellite, plugin, _ = audio_topology
+    go_on = threading.Event()
 
-    satellite.send(Message("recognizer_loop:b64_transcribe", AUDIO))
-    assert blocked.started.wait(10)
-    satellite.send(Message("speak:b64_audio", {"utterance": "hi", "lang": "en-us"}))
-    assert heard == []
-    blocked.go_on.set()
-    _wait_for(lambda: len(heard) == 2)
-
-    assert [m.msg_type for m in heard] == [STT_ANSWER, TTS_ANSWER]
+    with mock.patch.object(plugin, "get_b64_tts", side_effect=lambda m: go_on.wait(20) and "x"):
+        for _ in range(3):
+            satellite.send(Message("speak:b64_audio", {"utterance": "hi", "lang": "en-us"}))
+        satellite.send(Message("recognizer_loop:b64_audio", AUDIO))
+        try:
+            _wait_for(lambda: _utterances(master))
+        finally:
+            go_on.set()
+            _finish()
 
 
 def test_a_slow_request_holds_up_no_other_client(audio_topology):
@@ -134,29 +132,77 @@ def test_a_slow_request_holds_up_no_other_client(audio_topology):
         other.cleanup()
 
 
-def test_a_client_that_sends_too_many_requests_is_told(audio_topology):
-    from hivemind_audio_binary_protocol.agent_requests import MAX_WAITING_REQUESTS
-    _, _, satellite, _, stt = audio_topology
+def test_a_long_answer_loses_no_sentence(audio_topology):
+    """Each sentence is one request, and a satellite drops the ones that fail."""
+    _, _, satellite, plugin, _ = audio_topology
+    go_on = threading.Event()
+    heard = _listen(satellite, TTS_ANSWER)
+    sentences = [f"sentence {i}" for i in range(40)]
+
+    with mock.patch.object(plugin, "get_b64_tts", side_effect=lambda m: go_on.wait(20) and "x"):
+        for sentence in sentences:
+            satellite.send(Message("speak:b64_audio", {"utterance": sentence, "lang": "en-us"}))
+        go_on.set()
+        _wait_for(lambda: len(heard) == len(sentences))
+
+    assert [(m.data["utterance"], m.data["audio"]) for m in heard] == [(s, "x") for s in sentences]
+
+
+def test_a_client_whose_requests_need_too_much_memory_is_told(audio_topology):
+    _, _, satellite, plugin, stt = audio_topology
     blocked = _Blocked(stt)
+    speaking, go_on = threading.Event(), threading.Event()
     heard = _listen(satellite, STT_ANSWER, UNKNOWN, "speak:synth.error", TTS_ANSWER)
-    satellite.send(Message("recognizer_loop:b64_transcribe", AUDIO))
-    assert blocked.started.wait(10)
-    for _ in range(MAX_WAITING_REQUESTS):
+
+    def synthesize(message):
+        speaking.set()
+        assert go_on.wait(20)
+        return "x"
+
+    with mock.patch("hivemind_audio_binary_protocol.agent_requests.MAX_WAITING_BYTES", 10), \
+            mock.patch.object(plugin, "get_b64_tts", side_effect=synthesize):
         satellite.send(Message("recognizer_loop:b64_transcribe", AUDIO))
-    assert heard == []
+        satellite.send(Message("speak:b64_audio", {"utterance": "hi"}))
+        assert blocked.started.wait(10) and speaking.wait(10)
+        # nothing waits yet, so a request over the limit is taken
+        satellite.send(Message("recognizer_loop:b64_transcribe", AUDIO))
+        satellite.send(Message("speak:b64_audio", {"utterance": "hi"}))
+        assert heard == []
+        satellite.send(Message("recognizer_loop:b64_transcribe", AUDIO))
+        satellite.send(Message("recognizer_loop:b64_audio", AUDIO))
+        satellite.send(Message("speak:synth", {"utterance": "hi"}))
+        satellite.send(Message("speak:b64_audio", {"utterance": "hi"}))
 
-    satellite.send(Message("recognizer_loop:b64_transcribe", AUDIO))
-    satellite.send(Message("recognizer_loop:b64_audio", AUDIO))
-    satellite.send(Message("speak:synth", {"utterance": "hi"}))
-    satellite.send(Message("speak:b64_audio", {"utterance": "hi"}))
+        assert [(m.msg_type, m.data) for m in heard] == [
+            (STT_ANSWER, {"lang": "en-us", "transcriptions": [], "error": "stt_failed"}),
+            (UNKNOWN, {"error": "stt_failed"}),
+            ("speak:synth.error", {"utterance": "hi"}),
+            (TTS_ANSWER, {"utterance": "hi", "audio": None})]
+        blocked.go_on.set()
+        go_on.set()
+        _wait_for(lambda: len(heard) == 4 + 4)
 
-    assert [(m.msg_type, m.data) for m in heard] == [
-        (STT_ANSWER, {"lang": "en-us", "transcriptions": [], "error": "stt_failed"}),
-        (UNKNOWN, {"error": "stt_failed"}),
-        ("speak:synth.error", {"utterance": "hi"}),
-        (TTS_ANSWER, {"utterance": "hi", "audio": None})]
-    blocked.go_on.set()
-    _wait_for(lambda: len(heard) == 4 + 1 + MAX_WAITING_REQUESTS)
+
+def test_a_client_that_left_needs_no_speech(audio_topology):
+    _, _, satellite, plugin, _ = audio_topology
+    speaking, go_on = threading.Event(), threading.Event()
+    spoken = []
+
+    def synthesize(message):
+        spoken.append(message.data["utterance"])
+        speaking.set()
+        assert go_on.wait(20)
+        return "x"
+
+    with mock.patch.object(plugin, "get_b64_tts", side_effect=synthesize):
+        satellite.send(Message("speak:b64_audio", {"utterance": "one"}))
+        assert speaking.wait(10)
+        satellite.send(Message("speak:b64_audio", {"utterance": "two"}))
+        satellite.disconnect()
+        go_on.set()
+        _finish()
+
+    assert spoken == ["one"]
 
 
 def test_the_utterance_goes_to_the_bus_of_the_client(audio_topology):
@@ -167,7 +213,7 @@ def test_the_utterance_goes_to_the_bus_of_the_client(audio_topology):
 
     with mock.patch.object(master.agent_protocol, "get_bus", return_value=bus) as get_bus:
         satellite.send(Message("recognizer_loop:b64_audio", AUDIO))
-        _finish(satellite)
+        _finish()
 
     get_bus.assert_called_with(connection)
     (utterance,), _ = bus.emit.call_args
@@ -182,7 +228,7 @@ def test_speech_while_the_agent_bus_is_down_is_answered(audio_topology):
     with mock.patch.object(master.agent_protocol, "get_bus",
                            side_effect=ConnectionError("no OVOS messagebus")):
         satellite.send(Message("recognizer_loop:b64_audio", AUDIO))
-        _finish(satellite)
+        _finish()
 
     assert [m.data for m in heard] == [{"error": "backend_unavailable"}]
 

@@ -14,29 +14,37 @@ from hivemind_core.protocol import HiveMindClientConnection
 from ovos_bus_client.message import Message
 from ovos_utils.log import LOG
 
-#: Requests of one client that may wait. The next one fails at once: the thread
-#: that offers it serves every client, so it can not wait for a free place.
-MAX_WAITING_REQUESTS = 8
+#: Size of the requests in one queue that may wait. A long answer is one speech
+#: request for each sentence, and a satellite drops a sentence that fails, so the
+#: number of requests has no limit. A request over the limit fails at once: the
+#: thread that offers it serves every client, so it can not wait for free space.
+MAX_WAITING_BYTES = 16 * 1024 * 1024
 
 UNKNOWN = "recognizer_loop:speech.recognition.unknown"
 
 
 class AgentRequests:
-    """Runs the audio requests of each client in the order they came."""
+    """Runs the audio requests of each client in the order they came.
+
+    Each client has two queues, one for STT and one for speech: a satellite asks
+    for a whole answer at once, and what the user says next must not wait for it.
+    """
 
     def __init__(self, host: Any) -> None:
         """
         Args:
             host: The ``AudioBinaryProtocol`` that owns this helper.
         """
+        self._host = host
         self._stt: Dict[str, Callable[[Message], None]] = {
             "recognizer_loop:b64_audio": host.handle_audio_b64,
             "recognizer_loop:b64_transcribe": host.handle_transcribe_b64}
         self._handlers = {**self._stt,
                           "speak:b64_audio": host.handle_speak_b64,
                           "speak:synth": host.handle_speak_synth}
-        #: Requests that wait, by peer. A peer is here while its thread runs.
-        self._waiting: Dict[str, Deque[Message]] = {}
+        #: Requests that wait and their sizes, by peer and by STT or not. A key is
+        #: here while its thread runs.
+        self._waiting: Dict[Tuple[str, bool], Deque[Tuple[Message, int]]] = {}
         self._lock = threading.Lock()
         # an STT plugin does not have to be thread-safe
         self._stt_lock = threading.Lock()
@@ -49,31 +57,37 @@ class AgentRequests:
         """
         if message.msg_type not in self._handlers:
             return False
+        size = len(message.serialize())
+        key = (client.peer, message.msg_type in self._stt)
         with self._lock:
-            waiting = self._waiting.get(client.peer)
+            waiting = self._waiting.get(key)
             if waiting is None:
-                waiting = deque([message])
-                threading.Thread(target=self._run, args=(client.peer, waiting),
+                waiting = deque([(message, size)])
+                threading.Thread(target=self._run, args=(*key, waiting),
                                  name="agent-requests", daemon=True).start()
-                self._waiting[client.peer] = waiting
+                self._waiting[key] = waiting
                 return True
-            if len(waiting) < MAX_WAITING_REQUESTS:
-                waiting.append(message)
+            if not waiting or sum(s for _, s in waiting) + size <= MAX_WAITING_BYTES:
+                waiting.append((message, size))
                 return True
-        LOG.error(f"too many audio requests of {client.peer} wait, refusing "
+        LOG.error(f"the audio requests of {client.peer} that wait are too large, refusing "
                   f"'{message.msg_type}'")
         client.send(HiveMessage(HiveMessageType.BUS, self._failed(message)))
         return True
 
-    def _run(self, peer: str, waiting: Deque[Message]) -> None:
+    def _run(self, peer: str, is_stt: bool, waiting: Deque[Tuple[Message, int]]) -> None:
         while True:
             with self._lock:
                 if not waiting:
-                    del self._waiting[peer]
+                    del self._waiting[peer, is_stt]
                     return
-                message = waiting.popleft()
+                message, _ = waiting.popleft()
+            # the client left, so only its speech for the agent still has a use
+            if (peer not in self._host.hm_protocol.clients
+                    and message.msg_type != "recognizer_loop:b64_audio"):
+                continue
             try:
-                if message.msg_type in self._stt:
+                if is_stt:
                     with self._stt_lock:
                         self._handlers[message.msg_type](message)
                 else:
