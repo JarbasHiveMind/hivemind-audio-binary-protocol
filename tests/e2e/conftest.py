@@ -42,6 +42,7 @@ _AUDIO_TYPES = [
     "recognizer_loop:b64_transcribe",
     "recognizer_loop:b64_audio",
     "speak:b64_audio",
+    "ovos.utterance.speak.b64",
     "speak:synth",
 ]
 
