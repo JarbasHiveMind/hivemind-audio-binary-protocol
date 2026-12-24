@@ -8,9 +8,17 @@ description = "Audio binary protocol for HiveMind"
 readme = "README.md"
 authors = [{ name = "jarbasAI", email = "jarbasai@mailfence.com" }]
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 keywords = ["hivemind", "audio", "binary", "protocol", "plugin"]
-dynamic = ["version", "dependencies"]
+dynamic = ["version"]
+dependencies = [
+    "ovos-simple-listener",
+    "hivemind_bus_client>=1.0.0a1",
+    # 0.12.0a1 added BinaryDataHandlerProtocol.handle_agent_message
+    "hivemind-plugin-manager>=0.12.0a1",
+    "ovos-plugin-manager>=2.10.0a1",
+    "click",
+]
 
 [project.urls]
 Homepage = "https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol"
@@ -24,6 +32,8 @@ test = [
     # from at runtime but is supplied by the server that loads it — so it
     # is a test-only dependency here, matching the other protocol plugins.
     "hivescope>=0.5.0a2",
+    # 5.4.22a1 offers the messages of a client to the binary plugin
+    "hivemind-core>=5.4.22a1",
 ]
 
 [project.entry-points."hivemind.binary.protocol"]
@@ -38,4 +48,3 @@ include-package-data = true
 
 [tool.setuptools.dynamic]
 version = { attr = "hivemind_audio_binary_protocol.version.__version__" }
-dependencies = { file = ["requirements.txt"] }

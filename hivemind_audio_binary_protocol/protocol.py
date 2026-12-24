@@ -30,6 +30,7 @@ from ovos_simple_listener import SimpleListener, ListenerCallbacks
 from ovos_utils.fakebus import FakeBus
 from ovos_utils.log import LOG
 
+from hivemind_audio_binary_protocol.agent_requests import AgentRequests
 from hivemind_audio_binary_protocol.asr_handler import words, ASRHandler, SerialWorker, STT_MAX_PENDING  # noqa: F401
 from hivemind_audio_binary_protocol.tts_handler import TTSHandler
 from hivemind_audio_binary_protocol.transformers import (AudioTransformersService,
@@ -324,7 +325,9 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
 
             self.callbacks.on_disconnect = wrapper
 
-        # agent protocol payloads with binary audio results
+        # agent protocol payloads with binary audio results. The agent can send
+        # them too, and a hivemind-core that does not call
+        # ``handle_agent_message`` sends the ones of the clients here
         self.agent_protocol.bus.on("recognizer_loop:b64_audio", self.handle_audio_b64)
         self.agent_protocol.bus.on("recognizer_loop:b64_transcribe", self.handle_transcribe_b64)
         self.agent_protocol.bus.on("speak:b64_audio", self.handle_speak_b64)
@@ -524,13 +527,31 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
     def _b64_request_lang(message: Message) -> Optional[str]:
         return get_message_lang(message) if message.data.get("lang") else None
 
-    def _answer(self, message: Message, answer: Message) -> None:
-        """Send ``answer`` to the client that sent ``message``; to the agent bus when no client did."""
-        client = self.hm_protocol.clients.get(message.context.get("source"))
+    def is_connected(self, client: HiveMindClientConnection) -> bool:
+        """False also when a later connection has the same peer name."""
+        return self.hm_protocol.clients.get(client.peer) is client
+
+    def is_revoked(self, client: HiveMindClientConnection) -> bool:
+        """True when the client no longer has the access key of this connection.
+
+        No row is not a revoke: some databases report a failed read as no row.
+        """
+        user = client.resolve_user(self.hm_protocol.db, force=True)
+        return user is not None and user.api_key != client.key
+
+    def _send(self, client: HiveMindClientConnection, payload: HiveMessage) -> None:
+        """Send ``payload`` to the connection that asked for it, if it is still there."""
+        if self.is_connected(client):
+            client.send(payload)
+        else:
+            LOG.info(f"{client.peer} left before its answer was ready")
+
+    def _answer(self, client: Optional[HiveMindClientConnection], answer: Message) -> None:
+        """Send ``answer`` to ``client``; to the agent bus when no client asked."""
         if client is None:
             self.hm_protocol.agent_protocol.bus.emit(answer)
         else:
-            client.send(HiveMessage(HiveMessageType.BUS, payload=answer))
+            self._send(client, HiveMessage(HiveMessageType.BUS, payload=answer))
 
     def _b64_format_error(self, message: Message) -> Optional[Dict[str, Any]]:
         """The error fields for a stated audio format that cannot be processed, else None."""
@@ -644,10 +665,43 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         """
         self.asr_handler.handle_handle_request(bin_data, sample_rate, sample_width, lang, client)
 
-    def handle_audio_b64(self, message: Message):
+    @property
+    def agent_requests(self) -> AgentRequests:
+        """The helper that runs the audio requests that hivemind-core offers, made on first use."""
+        helper = self.__dict__.get("_agent_requests")
+        if helper is None:
+            with _HANDLER_LOCK:
+                helper = self.__dict__.get("_agent_requests")
+                if helper is None:
+                    helper = self.__dict__["_agent_requests"] = AgentRequests(self)
+        return helper
+
+    def handle_agent_message(self, message: Message, client: HiveMindClientConnection) -> bool:
+        """Take the audio requests of a client, so that hivemind-core does not emit them on the agent bus.
+
+        Args:
+            message: A message of ``client`` that the policies admitted.
+            client: The connection that sent it.
+
+        Returns:
+            bool: True for an audio request, which runs on a thread of this plugin.
+        """
+        return self.agent_requests.take(message, client)
+
+    def handle_audio_b64(self, message: Message,
+                         client: Optional[HiveMindClientConnection] = None):
+        """Give the utterance in base64 audio to the agent.
+
+        Args:
+            message: The request.
+            client: The connection that asked, or None for a request from the agent bus.
+        """
+        offered = client is not None
+        if client is None:
+            client = self.hm_protocol.clients.get(message.context.get("source"))
         error = self._b64_format_error(message)
         if error:
-            self._answer(message, message.reply("recognizer_loop:speech.recognition.unknown", error))
+            self._answer(client, message.reply("recognizer_loop:speech.recognition.unknown", error))
             return
         answer = {}
         try:
@@ -658,20 +712,36 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                 context = self.metadata_transformers.transform(context)
         except Exception as e:
             LOG.exception(f"b64 STT failed: {e}")
-            self._answer(message, message.reply("recognizer_loop:speech.recognition.unknown",
-                                                {"error": "stt_failed"}))
+            self._answer(client, message.reply("recognizer_loop:speech.recognition.unknown",
+                                               {"error": "stt_failed"}))
             return
         if not transcriptions:
-            self._answer(message, message.reply("recognizer_loop:speech.recognition.unknown", {}))
+            self._answer(client, message.reply("recognizer_loop:speech.recognition.unknown", {}))
             return
         msg: Message = message.forward("recognizer_loop:utterance",
                                        {"utterances": utterances, "lang": lang})
         msg.context.update(context)
-        self.hm_protocol.agent_protocol.bus.emit(msg)
+        if client is None:
+            self.hm_protocol.agent_protocol.bus.emit(msg)
+            return
+        try:
+            # the access key can be revoked while the request waits
+            if offered and self.is_revoked(client):
+                LOG.warning(f"dropping the speech of {client.peer}: its access key was revoked")
+                return
+            bus = self.hm_protocol.get_bus(client)
+        except Exception as e:  # the agent bus or the client database is down
+            LOG.error(f"can not give the utterance of {client.peer} to the agent: {e}")
+            self._answer(client, message.reply("recognizer_loop:speech.recognition.unknown",
+                                               {"error": "backend_unavailable"}))
+            return
+        bus.emit(msg)
 
-    def handle_transcribe_b64(self, message: Message):
+    def handle_transcribe_b64(self, message: Message,
+                              client: Optional[HiveMindClientConnection] = None):
         source = message.context.get("source")
-        client = self.hm_protocol.clients.get(source)
+        if client is None:
+            client = self.hm_protocol.clients.get(source)
         if client is None:
             LOG.error(f"Can not reply to recognizer_loop:b64_transcribe: "
                       f"unknown source client '{source}'")
@@ -689,10 +759,12 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
         msg: Message = message.reply("recognizer_loop:b64_transcribe.response", data)
         if msg.context.get("destination") is None:
             msg.context["destination"] = "skills"  # ensure not treated as a broadcast
-        client.send(HiveMessage(HiveMessageType.BUS, msg))
+        self._send(client, HiveMessage(HiveMessageType.BUS, msg))
 
-    def handle_speak_b64(self, message: Message):
-        client = self.hm_protocol.clients[message.context["source"]]
+    def handle_speak_b64(self, message: Message,
+                         client: Optional[HiveMindClientConnection] = None):
+        if client is None:
+            client = self.hm_protocol.clients[message.context["source"]]
 
         msg: Message = message.reply("speak:b64_audio.response", dict(message.data))
         try:
@@ -702,23 +774,27 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
             msg.data["audio"] = None
         if msg.context.get("destination") is None:
             msg.context["destination"] = "audio"  # ensure not treated as a broadcast
-        payload = HiveMessage(HiveMessageType.BUS, msg)
-        client.send(payload)
+        self._send(client, HiveMessage(HiveMessageType.BUS, msg))
 
-    def handle_speak_synth(self, message: Message):
-        client = self.hm_protocol.clients[message.context["source"]]
+    def handle_speak_synth(self, message: Message,
+                           client: Optional[HiveMindClientConnection] = None):
+        if client is None:
+            client = self.hm_protocol.clients[message.context["source"]]
         lang = get_message_lang(message)
         utterance = message.data["utterance"]
 
         try:
-            message.data["utterance"], context = self.transform_dialogs(utterance, lang)
+            transformed, context = self.transform_dialogs(utterance, lang)
+            # a copy: hivemind-core still reads the message that it offered
+            message = Message(message.msg_type, {**message.data, "utterance": transformed},
+                              message.context)
             wav = self.get_tts(message)
             with open(wav, "rb") as f:
                 bin_data = f.read()
         except Exception as e:
             LOG.exception(f"TTS failed for {client.peer}: {e}")
-            client.send(HiveMessage(HiveMessageType.BUS,
-                                    payload=Message("speak:synth.error", {"utterance": utterance})))
+            self._send(client, HiveMessage(HiveMessageType.BUS,
+                                           payload=Message("speak:synth.error", {"utterance": utterance})))
             return
         metadata = {"lang": lang,
                     "file_name": wav.split("/")[-1],
@@ -728,4 +804,4 @@ class AudioBinaryProtocol(BinaryDataHandlerProtocol):
                               payload=bin_data,
                               metadata=metadata,
                               bin_type=HiveMindBinaryPayloadType.TTS_AUDIO)
-        client.send(payload)
+        self._send(client, payload)

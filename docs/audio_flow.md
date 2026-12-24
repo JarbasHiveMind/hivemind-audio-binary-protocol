@@ -184,9 +184,7 @@ With `tts_prefetch: true`, a sentence is synthesised on a worker thread when
 the server forwards `speak`. The TTS engine runs one synthesis at a time, and a
 request goes before every prefetch that has not started. A sentence in the TTS
 cache is sent at once. A request for a sentence that is not cached waits for a
-synthesis that already runs. This is a known limit: the thread that handles
-`speak:synth` delivers every bus message, so during this wait no satellite gets
-a bus message.
+synthesis that already runs.
 
 `speak:b64_audio` returns a BUS message with `{"audio": "<base64>", ...}`.
 
@@ -202,6 +200,41 @@ A client can also send `recognizer_loop:b64_audio` as a regular BUS message
 
 This path is used by clients that cannot send binary frames (e.g. HTTP transport
 clients or the Web UI).
+
+## Audio requests in ordinary messages
+
+A client sends four audio requests as ordinary messages: `recognizer_loop:b64_audio`,
+`recognizer_loop:b64_transcribe`, `speak:b64_audio` and `speak:synth`. The OVOS services
+`ovos-dinkum-listener` and `ovos-audio` listen for some of them too. `hivemind-core` offers
+each message of a client to `handle_agent_message()` first. The plugin takes the four
+requests, and they do not reach the agent bus. So the client gets one answer, also when a
+full OVOS runs on the same bus.
+
+- The requests run on a thread of the plugin (`AgentRequests` in `agent_requests.py`). The
+  transport does not wait for them.
+- The transcription requests of one client run one at a time, in the order they came. The
+  speech requests of one client do the same, on a second thread. So what the user says does
+  not wait for the synthesis of a long answer.
+- One of these requests at a time uses the STT plugin, and the TTS engine runs one synthesis
+  at a time. The other clients wait during this time. So an engine that hangs stops the
+  transcriptions, or the speech, of all clients. A sentence in the TTS cache does not wait.
+- The requests that wait can use 16 MiB for each client and each of the two threads. A request over this limit gets the
+  failure answer of its type at once. The number of requests has no limit, because a
+  long answer is one speech request for each sentence.
+- Answers stay with the connection that asked. When it closes, its waiting requests are
+  dropped. Only `recognizer_loop:b64_audio` still runs, and its utterance goes to the bus of
+  that client. It is dropped too when the access key was revoked.
+- The order holds between the requests. A message for the agent that a client sends after
+  `recognizer_loop:b64_audio` can reach the agent before the utterance. Use the binary STT
+  handle request when the order matters.
+- When the agent bus is down, `recognizer_loop:b64_audio` gets
+  `recognizer_loop:speech.recognition.unknown` with `"error": "backend_unavailable"`.
+  The other three requests do not need the bus.
+
+A `hivemind-core` that does not offer messages emits the requests on the agent bus. The
+plugin also listens there, and it then answers a request that an OVOS service answers too.
+On that path, `speak:synth` waits on the thread that delivers every bus message, so no
+satellite gets a bus message during a synthesis.
 
 ---
 [Home](../README.md) · [Configuration →](configuration.md)
