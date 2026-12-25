@@ -35,6 +35,7 @@ The metadata of a payload gives `sample_rate`, `sample_width` and `lang`. The fi
 
 | Request | Answer |
 | :--- | :--- |
+| `RAW_AUDIO` | The listener events. `recognizer_loop:utterance` also goes to the agent. See [Microphone stream](#microphone-stream). |
 | `STT_AUDIO_TRANSCRIBE` | `recognizer_loop:transcribe.response` with `transcriptions` and `lang` |
 | `STT_AUDIO_HANDLE` | `recognizer_loop:utterance` goes to the agent |
 | `recognizer_loop:b64_audio` | `recognizer_loop:utterance` goes to the agent |
@@ -127,7 +128,8 @@ takes the five message types above, so another service on the agent bus does not
   order is important, use `STT_AUDIO_HANDLE`.
 
 This needs hivemind-core 5.4.22a1 or later. With an earlier release, the messages go on the agent bus. The plugin
-answers them from there, and another service on that bus can answer them too.
+answers four of them from there, and another service on that bus can answer them too. The plugin does not answer
+`ovos.utterance.speak.b64` from the agent bus. Use `speak:b64_audio` with an earlier release.
 
 ## TTS
 

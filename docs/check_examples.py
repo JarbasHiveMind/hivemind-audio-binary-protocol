@@ -20,7 +20,9 @@ README = (ROOT / "README.md").read_text()
 PAGES = {p.name: p.read_text() for p in (ROOT / "docs").glob("*.md")}
 
 #: Values of ovos_spec_tools.messages.SpecMessage, which is not part of this repository.
-SPEC = {"SPEAK_B64": "ovos.utterance.speak.b64"}
+SPEC = {"SPEAK_B64": "ovos.utterance.speak.b64",
+        "AUDIO_SPEECH": "ovos.audio.speech",
+        "MIC_LISTEN": "ovos.mic.listen"}
 
 CHAINS = {"audio_transformers": "transform_audio",
           "utterance_transformers": "transform_utterances",
@@ -35,7 +37,8 @@ ENTRIES = {"RAW_AUDIO": ("add_listener", "text_callback"),
            "recognizer_loop:b64_audio": ("handle_audio_b64",),
            "recognizer_loop:b64_transcribe": ("handle_transcribe_b64",),
            "speak:synth": ("handle_speak_synth",),
-           "speak:b64_audio": ("handle_speak_b64",)}
+           "speak:b64_audio": ("handle_speak_b64",),
+           "ovos.utterance.speak.b64": ("handle_speak_b64",)}
 
 errors = []
 
@@ -116,7 +119,8 @@ def reachable(start):
 
 
 header, *rows = table(PAGES["configuration.md"], "Request")
-documented = {names(r[0])[0]: {names(h)[0]: cell for h, cell in zip(header[1:], r[1:])} for r in rows}
+documented = {request: {names(h)[0]: cell for h, cell in zip(header[1:], r[1:])}
+              for r in rows for request in names(r[0])}
 source = {request: {chain: "yes" if call in reachable(entry) else "no" for chain, call in CHAINS.items()}
           for request, entry in ENTRIES.items()}
 check("transformer chains", documented, source)
@@ -138,6 +142,41 @@ check("message requests", sorted(names(r[0])[0] for r in table(PAGES["audio_flow
       sorted(topics))
 grants = {names(r[0])[0]: names(r[1]) for r in table(PAGES["operations.md"], "What the client sends")[1:]}
 check("permissions of the message requests", {t: grants.get(t) for t in topics}, {t: [t] for t in topics})
+
+# mycroft.conf fallback
+fallback = {node.targets[0].slice.value: ".".join(re.findall(r"\['(\w+)'\]", ast.unparse(node.value)))
+            for node in ast.walk(TREES["protocol.py"]) if isinstance(node, ast.Assign)
+            and ast.unparse(node.targets[0]).startswith("self.config[") and ast.unparse(node.value).startswith("config[")}
+fallback["wake_word"] = fallback.pop("wakeword")
+check("mycroft.conf fallback",
+      {names(r[0])[0]: names(r[1])[0] for r in table(PAGES["configuration.md"], "Plugin key")[1:]}, fallback)
+
+# message types of the answer tables: each one is named by the code that serves its request
+named = {}
+for tree in TREES.values():
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            found = named.setdefault(node.name, set())
+            for n in ast.walk(node):
+                if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                    found.add(n.value)
+                elif isinstance(n, ast.Attribute) and ast.unparse(n.value) == "SpecMessage":
+                    found.add(SPEC[n.attr])
+#: The methods that answer a failure from outside the calls of ENTRIES.
+FAILURES = {"RAW_AUDIO": ("error_callback",),
+            "STT_AUDIO_TRANSCRIBE": ("handle_transcribe_request",),
+            "STT_AUDIO_HANDLE": ("handle_handle_request",)}
+for heading in ("Answers", "Failure answers"):
+    section = PAGES["audio_flow.md"].split(f"\n## {heading}\n")[1].split("\n## ")[0]
+    rows = table(section, "Request")[1:]
+    check(f"{heading}: requests", sorted(n for r in rows for n in names(r[0])), sorted(ENTRIES))
+    for row in rows:
+        types = sorted({t for cell in row[1:] for t in names(cell)
+                        if re.fullmatch(r"[a-z0-9_.:]+", t) and (":" in t or t.startswith("ovos."))})
+        for request in names(row[0]):
+            start = ENTRIES.get(request, ()) + FAILURES.get(request, ())
+            source = set().union(*(named.get(f, set()) for f in set(start) | reachable(start)))
+            check(f"{heading}: message types of {request}", types, [t for t in types if t in source])
 
 # error codes
 codes = {code for text in SOURCES.values() for code in re.findall(r'"error": "([a-z_]+)"', text)}

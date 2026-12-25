@@ -94,7 +94,7 @@ Each chain applies to some requests only:
 | `recognizer_loop:b64_audio` | yes | yes | yes | no | no |
 | `recognizer_loop:b64_transcribe` | yes | no | no | no | no |
 | `speak:synth` | no | no | no | yes | yes |
-| `speak:b64_audio` | no | no | no | no | yes |
+| `speak:b64_audio`, `ovos.utterance.speak.b64` | no | no | no | no | yes |
 
 An audio transformer that detects the language sets the STT language of a request that names none. A TTS transformer
 works on a copy of the audio file, so the TTS cache does not change. The

@@ -47,7 +47,8 @@ has no field for the number of channels. The plugin does not convert audio:
 
 - It refuses another sample rate or width
   ([issue 83](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/issues/83)).
-- It reads the header of a WAV file as samples, so the transcription is wrong
+- It reads the header of a WAV file as samples and ignores the format that the header states. A WAV file at a rate
+  other than 16000 Hz, or with two channels, gives a wrong or empty transcription
   ([issue 85](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/issues/85)).
 
 Set the microphone of the satellite to the correct format.
