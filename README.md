@@ -1,126 +1,95 @@
 # hivemind-audio-binary-protocol
+<!-- agent-hint
+covers: what the plugin does, how to install it, the server.json block and its keys
+source: hivemind_audio_binary_protocol/protocol.py, pyproject.toml
+generated: no
+verify: python3 docs/check_examples.py
+see: docs/index.md
+-->
 
-Binary audio plugin for [hivemind-core](https://github.com/JarbasHiveMind/HiveMind-core).
+This plugin adds audio to [hivemind-core](https://github.com/JarbasHiveMind/HiveMind-core). It runs wake word detection,
+voice activity detection (VAD), speech-to-text (STT) and text-to-speech (TTS) on the server. A satellite sends audio to
+the server, and it gets text or synthesized speech back. The satellite needs no STT or TTS engine.
 
-The plugin adds server-side WakeWord detection, VAD, STT, and TTS to a hivemind-core hub. Lightweight satellites, such as [hivemind-mic-satellite](https://github.com/JarbasHiveMind/hivemind-mic-satellite), stream raw audio to the hub and receive transcriptions or synthesized speech. The satellites do not run those models locally.
-
-## Where it fits
-
-```
-hivemind-core
-  └── hivemind-plugin-manager  (BinaryDataHandlerFactory loads plugins by entry-point)
-        └── hivemind-audio-binary-protocol  ← this repo
-              ├── ovos-simple-listener  (WakeWord + VAD + STT pipeline)
-              └── OVOSTTSFactory / OVOSSTTFactory / OVOSVADFactory / OVOSWakeWordFactory
-```
-
-The plugin registers under the `hivemind.binary.protocol` entry-point group as
-`hivemind-audio-binary-protocol-plugin`.
+hivemind-core loads the plugin as its binary protocol, by the entry point name `hivemind-audio-binary-protocol-plugin`
+of the group `hivemind.binary.protocol`.
 
 ## Install
 
-```bash
-pip install hivemind-audio-binary-protocol
-```
-
-You also need OVOS STT, TTS, VAD, and WakeWord plugins. Install them as you would in a
-standard OVOS setup:
+Install the plugin in the environment that runs hivemind-core. The features on these pages are in prereleases, so keep
+`--prerelease=allow`.
 
 ```bash
-pip install ovos-stt-plugin-server ovos-tts-plugin-piper ovos-vad-plugin-silero \
-            ovos-ww-plugin-precise-lite
+uv pip install --prerelease=allow hivemind-core hivemind-audio-binary-protocol \
+    ovos-stt-plugin-server ovos-tts-plugin-server ovos-vad-plugin-silero ovos-ww-plugin-precise-onnx
 ```
 
-## Quickstart
+The last four packages are the STT, TTS, VAD and wake word plugins that the default `mycroft.conf` names. You can use
+other OpenVoiceOS plugins in their place.
 
-Add the `binary_protocol` block to `~/.config/hivemind-core/server.json`:
+## Configuration
+
+Put this block in `~/.config/hivemind-core/server.json`, then restart `hivemind-core listen`:
 
 ```json
 {
   "binary_protocol": {
     "module": "hivemind-audio-binary-protocol-plugin",
     "hivemind-audio-binary-protocol-plugin": {
-      "stt": {
-        "module": "ovos-stt-plugin-server",
-        "ovos-stt-plugin-server": {"url": "https://stt.openvoiceos.org"}
-      },
-      "tts": {
-        "module": "ovos-tts-plugin-piper",
-        "ovos-tts-plugin-piper": {"voice": "en_US-lessac-medium"}
-      },
-      "vad": {
-        "module": "ovos-vad-plugin-silero"
-      },
-      "wake_word": "hey_mycroft",
-      "hotwords": {
-        "hey_mycroft": {
-          "module": "ovos-ww-plugin-precise-lite",
-          "model": "https://github.com/OpenVoiceOS/precise-lite-models/raw/master/wakewords/en/hey_mycroft.tflite"
-        }
-      }
+      "stt": {"module": "ovos-stt-plugin-server"},
+      "tts": {"module": "ovos-tts-plugin-server"},
+      "vad": {"module": "ovos-vad-plugin-silero"}
     }
   }
 }
 ```
 
-Then start hivemind-core with the `listen` subcommand:
+| Key | Default | Effect |
+| :--- | :--- | :--- |
+| `stt` | none | The STT plugin. `module` names it. |
+| `tts` | none | The TTS plugin. `module` names it. |
+| `vad` | none | The VAD plugin. `module` names it. |
+| `wake_word`, `wakeword` | `listener.wake_word` of `mycroft.conf` | The wake word of the microphone stream. |
+| `hotwords` | `hotwords` of `mycroft.conf` | The wake word definitions. |
+| `audio_transformers` | `[]` | Plugins that change the audio before STT. |
+| `utterance_transformers` | `[]` | Plugins that change the transcription. |
+| `metadata_transformers` | `[]` | Plugins that change the message context. |
+| `dialog_transformers` | `[]` | Plugins that change the text before TTS. |
+| `tts_transformers` | `[]` | Plugins that change the synthesized audio. |
+| `tts_prefetch` | `false` | Starts the synthesis of a reply before the satellite asks for it. |
+
+A block with content must have `stt`, `tts` and `vad`. When the block is absent or empty, the plugin reads all its
+plugins from `mycroft.conf`. [Configuration](docs/configuration.md) gives the details.
+
+With no `url` in the STT block and no `host` in the TTS block, the two server plugins above send audio and reply text to
+public community servers. For private or offline operation, name your own servers or local plugins.
+
+## Example: a microphone satellite
+
+Add a client that may send the two message types of a
+[microphone satellite](https://github.com/JarbasHiveMind/hivemind-mic-satellite), and start the server:
 
 ```bash
+hivemind-core add-client --name my-mic-sat --allow recognizer_loop:utterance --allow speak:synth
 hivemind-core listen
 ```
 
-## Audio streaming modes
+`add-client` prints the access key and the password for the satellite. The satellite streams its microphone to the
+server. The server detects the wake word, transcribes the command and gives the utterance to the agent.
 
-This plugin handles three binary audio flows:
+The audio must be 16 kHz 16-bit mono PCM with no file header. The server refuses another sample rate or width
+([issue 83](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/issues/83)). It reads the header of a WAV
+file as samples ([issue 85](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/issues/85)).
 
-| Mode | Client sends | Hub returns | Use case |
-|---|---|---|---|
-| Microphone stream | Raw PCM audio chunks | Bus messages (wakeword/utterance events) | Mic satellite. The hub runs the full pipeline. |
-| STT transcription | Raw PCM audio | `recognizer_loop:transcribe.response` | Client wants a transcription without triggering skills. |
-| STT handle | Raw PCM audio | Triggers `recognizer_loop:utterance` on the bus | Client wants the hub to handle the utterance. |
+## Documentation
 
-The bus triggers TTS (`speak:synth` or `speak:b64_audio`) and returns binary WAV audio
-or a Base64-encoded string to the client.
-
-## Configuration reference
-
-The plugin's config block mirrors the OVOS plugin config convention. Each sub-plugin
-(`stt`, `tts`, `vad`) takes its standard OVOS config:
-
-| Key | Description |
-|---|---|
-| `stt` | STT plugin config. `module` selects the OVOS STT plugin. |
-| `tts` | TTS plugin config. `module` selects the OVOS TTS plugin. |
-| `vad` | VAD plugin config. `module` selects the OVOS VAD plugin. |
-| `wake_word` | WakeWord name (key into `hotwords`). |
-| `hotwords` | Dict of wakeword configurations, keyed by wakeword name. |
-| `utterance_transformers` | List of OVOS utterance transformer plugin names. |
-| `dialog_transformers` | List of OVOS dialog transformer plugin names. |
-| `metadata_transformers` | List of OVOS metadata transformer plugin names. |
-| `audio_transformers` | List of OVOS audio transformer plugin names applied to raw audio before STT. |
-| `tts_transformers` | List of OVOS tts transformer plugin names applied to synthesized audio after TTS. |
-| `tts_prefetch` | `false` by default. When `true`, a reply sentence (`speak`) is synthesised as soon as the server forwards it to a client allowed `speak:synth`; that client's `speak:synth` then joins the running synthesis instead of starting it one round trip later. Nothing is prefetched while dialog transformers are loaded, because they would delay every `speak`, or with `enable_cache: false` in the TTS config, because the engine would run twice. The TTS engine runs one synthesis at a time. A sentence in the TTS cache is sent at once. A request for a sentence that is not cached waits for a synthesis that already runs, and every bus message for every satellite waits with it. |
-
-If the config block is omitted, the plugin falls back to reading `mycroft.conf`
-(the standard OVOS configuration file) to select plugins.
-
-## Access control
-
-This plugin respects hivemind-core's per-client `allowed_types` whitelist. Clients must
-have the correct access to send binary audio or receive TTS output.
-
-## Related projects
-
-- [JarbasHiveMind/HiveMind-core](https://github.com/JarbasHiveMind/HiveMind-core) — the hub this plugin extends
-- [JarbasHiveMind/hivemind-plugin-manager](https://github.com/JarbasHiveMind/hivemind-plugin-manager) — loads this plugin by entry-point
-- [JarbasHiveMind/hivemind-mic-satellite](https://github.com/JarbasHiveMind/hivemind-mic-satellite) — reference satellite client for the microphone stream mode
+| Page | What you get there |
+| :--- | :--- |
+| [Configuration](docs/configuration.md) | Each key, the `mycroft.conf` fallback, transformers, TTS prefetch |
+| [Audio flow](docs/audio_flow.md) | Each request, its answer and its failure answer, threads and order |
+| [Operations](docs/operations.md) | Client permissions, audio format, load, log messages |
+| [HiveMind community docs](https://jarbashivemind.github.io/HiveMind-community-docs/server/audio-binary-protocol/) | This plugin in a HiveMind mesh, with its satellites |
 
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
-
-## Docs
-
-- [docs/audio_flow.md](docs/audio_flow.md): detailed STT/TTS flow, FakeMicrophone, per-client listeners
-- [docs/configuration.md](docs/configuration.md): full configuration reference
-- [docs/operations.md](docs/operations.md): plugin selection, satellite setup, authoring a binary plugin
