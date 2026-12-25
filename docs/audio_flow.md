@@ -128,8 +128,9 @@ takes the five message types above, so another service on the agent bus does not
   order is important, use `STT_AUDIO_HANDLE`.
 
 This needs hivemind-core 5.4.22a1 or later. With an earlier release, the messages go on the agent bus. The plugin
-answers four of them from there, and another service on that bus can answer them too. The plugin does not answer
-`ovos.utterance.speak.b64` from the agent bus. Use `speak:b64_audio` with an earlier release.
+answers them from there, and another service on that bus can answer them too. The bus client gives
+`ovos.utterance.speak.b64` to the plugin as `speak:b64_audio`. The answer is then `speak:b64_audio.response`, and no
+`ovos.mic.listen` follows. This needs the `emit_legacy` setting of the bus client, which is on by default.
 
 ## TTS
 
