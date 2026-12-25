@@ -1,117 +1,88 @@
 # Operations
+<!-- agent-hint
+covers: client permissions, satellites, audio format limits, load on the server, log messages
+source: hivemind_audio_binary_protocol/protocol.py, hivemind_audio_binary_protocol/agent_requests.py, hivemind_audio_binary_protocol/tts_handler.py
+generated: no
+verify: python3 docs/check_examples.py
+see: audio_flow.md
+-->
 
-## Choosing OVOS plugins
+This page helps you to run the plugin: which permissions a client needs, what the server loads, and what the log says.
 
-The hub's STT/TTS/VAD/WakeWord plugins are standard OVOS plugins. Choose them
-based on your hardware and latency requirements:
+## Client permissions
 
-| Use case | STT | TTS | VAD | WakeWord |
-|---|---|---|---|---|
-| Cloud-backed | `ovos-stt-plugin-server` | `ovos-tts-plugin-piper` | `ovos-vad-plugin-silero` | `ovos-ww-plugin-precise-lite` |
-| On-device (x86) | `ovos-stt-plugin-fasterwhisper` | `ovos-tts-plugin-piper` | `ovos-vad-plugin-silero` | `ovos-ww-plugin-precise-lite` |
-| On-device (RPi) | `ovos-stt-plugin-fasterwhisper` (tiny.en) | `ovos-tts-plugin-piper` | `ovos-vad-plugin-silero` | `ovos-ww-plugin-precise-lite` |
+A client that you add with no `--allow` has an empty list of allowed message types. hivemind-core denies all messages and
+all audio of such a client. Grant the types that the client sends:
 
-All plugins are discoverable via `pip install` and the OVOS plugin registry.
+| What the client sends | Grant |
+| :--- | :--- |
+| `RAW_AUDIO` | `recognizer_loop:utterance` |
+| `STT_AUDIO_HANDLE` | `recognizer_loop:utterance` |
+| `STT_AUDIO_TRANSCRIBE` | one message type or more, of any name |
+| `recognizer_loop:b64_audio` | `recognizer_loop:b64_audio` |
+| `recognizer_loop:b64_transcribe` | `recognizer_loop:b64_transcribe` |
+| `speak:synth` | `speak:synth` |
+| `speak:b64_audio` | `speak:b64_audio` |
+| `ovos.utterance.speak.b64` | `ovos.utterance.speak.b64` |
 
-## Satellite setup: hivemind-mic-satellite
+hivemind-core has no separate permission for binary audio. A client with one allowed type or more can send it.
 
-`hivemind-mic-satellite` is the reference lightweight satellite that streams
-raw microphone audio to a hub running this plugin:
+Use `--allow` when you add the client, or grant the types later with the node ID of the client:
 
 ```bash
-pip install hivemind-mic-satellite
-hivemind-mic-satellite --host ws://hub-address:5678 \
-                       --key your-api-key \
-                       --name my-satellite
+hivemind-core allow-msg "recognizer_loop:utterance" "speak:synth" <node_id>
 ```
 
-The satellite runs only:
-- Microphone capture
-- Optionally: local VAD to skip silence chunks before transmitting
+## Satellites
 
-All WakeWord, STT, and TTS processing runs on the hub.
+[hivemind-mic-satellite](https://github.com/JarbasHiveMind/hivemind-mic-satellite) streams its microphone as
+`RAW_AUDIO`. The
+[HiveMind community docs](https://jarbashivemind.github.io/HiveMind-community-docs/server/audio-binary-protocol/) say
+which other satellites use this plugin.
 
 ## Audio format
 
-The hub's `FakeMicrophone` expects:
-- Sample rate: 16 000 Hz
-- Sample width: 2 bytes (16-bit PCM)
-- Channels: 1 (mono)
+Send headerless PCM: 16000 Hz, 2 bytes for each sample, one channel. A request states the rate and the width, and it
+has no field for the number of channels. The plugin does not convert audio:
 
-Configure the satellite's microphone to match. Audio with a different rate or width is
-not converted: the frame is dropped and the client is told, with a
-`recognizer_loop:speech.recognition.unknown` message carrying
-`{"error": "unsupported_audio_format", "sample_rate": 16000, "sample_width": 2}`.
-A continuous microphone stream gets that refusal once per peer, not once per chunk, so
-the log shows one error per offending satellite for that path. One-shot STT requests are
-refused per request, so a client retrying in a loop does log repeatedly.
+- It refuses another sample rate or width
+  ([issue 83](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/issues/83)).
+- It reads the header of a WAV file as samples and ignores the format that the header states. A WAV file at a rate
+  other than 16000 Hz, or with two channels, gives a wrong or empty transcription
+  ([issue 85](https://github.com/JarbasHiveMind/hivemind-audio-binary-protocol/issues/85)).
 
-## Access key requirements
+Set the microphone of the satellite to the correct format.
 
-Provision the satellite's API key via `hivemind-core`:
+## Load on the server
 
-```bash
-hivemind-core add-client --name my-satellite
-```
+- The plugin loads one STT, one TTS and one VAD plugin at startup. All clients share them.
+- Each client that streams its microphone gets its own listener thread and its own wake word engine. They load when the
+  first chunk arrives.
+- The thread of the binary STT requests, one message request thread and each listener thread can call the STT plugin
+  at the same time.
+- The TTS engine runs one synthesis at a time. An engine that does not return stops the speech of all clients, except
+  for sentences in the TTS cache.
 
-The printed API key is what the satellite passes as `--key`. Ensure the
-client's `allowed_types` whitelist includes `recognizer_loop:utterance` (and
-any other message types it needs to send or receive).
+## Log messages
 
-## Resource considerations
+| Log text | Meaning |
+| :--- | :--- |
+| `No config passed to AudioBinaryProtocol` | The plugin block is absent or empty. The plugin reads `mycroft.conf`. |
+| `has no entry in` | The wake word has no definition in `hotwords`. The plugin does not start. |
+| `Rejecting audio from` | A binary payload has an unsupported format. |
+| `Rejecting b64 audio` | A Base64 request has an unsupported format. |
+| `that wait are too large` | A client has more than 16 MiB of requests that wait. |
+| `left before its answer was ready` | The client disconnected. The plugin drops the answer. |
+| `its access key was revoked` | The plugin drops the speech of that client. |
+| `unknown source client` | A `recognizer_loop:b64_transcribe` message on the agent bus names no connected client. |
 
-- Each connected satellite that streams audio gets its own `SimpleListener`
-  instance in memory, sharing the loaded STT/TTS/VAD/WW model instances.
-- Model loading happens once at startup — the first satellite connection triggers
-  instantiation if not already loaded.
-- On resource-constrained hardware, limit concurrent mic-streaming satellites
-  to avoid memory pressure.
+## Write a binary protocol plugin
 
-## Authoring a binary protocol plugin
-
-Implement `BinaryDataHandlerProtocol` from `hivemind_plugin_manager.protocols`:
-
-```python
-from dataclasses import dataclass, field
-from typing import Dict, Any, Optional
-from hivemind_plugin_manager.protocols import BinaryDataHandlerProtocol, ClientCallbacks
-from hivemind_core.protocol import HiveMindClientConnection
-
-@dataclass
-class MyBinaryProtocol(BinaryDataHandlerProtocol):
-    config: Dict[str, Any] = field(default_factory=dict)
-    hm_protocol: Optional[object] = None
-    callbacks: Optional[ClientCallbacks] = None
-
-    def handle_microphone_input(self, bin_data: bytes, sample_rate: int,
-                                sample_width: int,
-                                client: HiveMindClientConnection) -> None: ...
-
-    def handle_stt_transcribe_request(self, bin_data: bytes, sample_rate: int,
-                                      sample_width: int, lang: str,
-                                      client: HiveMindClientConnection) -> None: ...
-
-    def handle_stt_handle_request(self, bin_data: bytes, sample_rate: int,
-                                  sample_width: int, lang: str,
-                                  client: HiveMindClientConnection) -> None: ...
-```
-
-Register under `hivemind.binary.protocol` in `setup.py` or `pyproject.toml`:
-
-```python
-# setup.py
-entry_points={
-    'hivemind.binary.protocol': [
-        'my-binary-plugin=my_package:MyBinaryProtocol'
-    ]
-}
-```
-
-```toml
-# pyproject.toml
-[project.entry-points."hivemind.binary.protocol"]
-"my-binary-plugin" = "my_package:MyBinaryProtocol"
-```
+The base class is `BinaryDataHandlerProtocol` of
+[hivemind-plugin-manager](https://github.com/JarbasHiveMind/hivemind-plugin-manager). The community docs page
+[Writing plugins](https://jarbashivemind.github.io/HiveMind-community-docs/developers/writing-plugins/) gives the
+contract.
 
 ---
-[← Configuration](configuration.md) · [Home](../README.md)
+
+[← Prev](audio_flow.md) · [Home](index.md)
